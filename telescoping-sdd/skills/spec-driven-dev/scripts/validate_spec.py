@@ -146,6 +146,18 @@ from project_link import (  # noqa: E402
 from ucr import parse_ucr_stanza  # noqa: E402
 from run_state import derive_run_state, format_run_state, safe_print  # noqa: E402
 from reset_checkpoint import emit_reset_checkpoint  # noqa: E402
+from findings_removal import (  # noqa: E402
+    findings_scope,
+    format_findings_removal,
+    remove_artifact_findings,
+)
+from working_state_checks import (  # noqa: E402
+    advisory_records,
+    find_gitignore_gaps,
+    find_stray_sdd_dirs,
+    format_gitignore_warning,
+    format_stray_sdd_warning,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -1908,13 +1920,26 @@ def _handle_restore_anchor(spec_dir: Path, project_root: Optional[Path]) -> int:
     return 0
 
 
-def _handle_approve(args, spec_dir: Path, project_root: Optional[Path]) -> int:
+def _handle_approve(
+    args, spec_dir: Path, project_root: Optional[Path], *, marker_root: Optional[Path] = None
+) -> int:
     """`--approve {spec,design,tasks}` mode (audit R3.2 — extracted from main).
 
     Gates on the directory↔identifier cross-check (all three targets) and, unless
     --force/--task-tick, the matching phase validator (Decision E), then stamps
     via approve_document. Returns a process exit code.
+
+    A successful stamp then removes the approved artifact's own panel findings
+    files (Set 1, R2) under the approval's marker root: `marker_root` when given
+    (main() passes the value it computed once), else
+    `_resolve_marker_root_and_key(spec_dir, project_root)[0]`. Without
+    `--project-root` that is the root `archive_pass.py --posture-report` prints
+    as `PANEL-SCRATCH: root=`; with an explicit `--project-root` that differs
+    from it, the findings stay under the other root until the next loop
+    re-entry clear (DK5). Removal never changes the exit code.
     """
+    for stray in find_stray_sdd_dirs(spec_dir, tier="sdd", explicit_root=project_root):
+        print(format_stray_sdd_warning(stray))
     file_map = {"spec": "spec.md", "design": "design.md", "tasks": "tasks.md"}
     target = resolve_artifact(spec_dir, file_map[args.approve])
     if not target.is_file():
@@ -2023,6 +2048,18 @@ def _handle_approve(args, spec_dir: Path, project_root: Optional[Path]) -> int:
     if stamped:
         for line in plan.post_lines:
             print(line)
+        # Set 1 (R2): remove this artifact's own findings files. Every refusal
+        # returned above; the approval is stamped, so nothing here may raise or
+        # change the exit code.
+        try:
+            root = marker_root
+            if root is None:
+                root = _resolve_marker_root_and_key(spec_dir, project_root)[0]
+            scope = findings_scope("sdd", Path(spec_dir).resolve())
+            for line in format_findings_removal(remove_artifact_findings(root, scope, target)):
+                print(line)
+        except Exception:  # noqa: BLE001 - best-effort after the stamp
+            pass
     # Reset-at-gate advisory (R1): only on a successful, non-task-tick stamp —
     # after the load-bearing approve_document returns. Best-effort, never raises.
     if stamped and not args.task_tick:
@@ -2143,6 +2180,8 @@ def _handle_run_state(args, spec_dir: Path, project_root: Optional[Path]) -> int
         marker_root = _resolve_marker_root_and_key(spec_dir, project_root)[0]
         if getattr(args, "output", "text") == "json":
             safe_print("note: --run-state emits text only this cycle")
+        for stray in find_stray_sdd_dirs(spec_dir, tier="sdd", explicit_root=project_root):
+            safe_print(format_stray_sdd_warning(stray))
         state = derive_run_state(
             tier="sdd",
             artifact_dir=spec_dir,
@@ -2329,6 +2368,22 @@ def _run_validation(args, spec_dir: Path, project_root: Optional[Path]) -> int:
             print()
         if not pending_result.passed:
             all_passed = False
+
+    # Set 1 (R5, R6): advisory warnings. They never enter a ValidationResult,
+    # so neither `result` nor the exit code changes.
+    stray_dirs = find_stray_sdd_dirs(spec_dir, tier="sdd", explicit_root=project_root)
+    gaps = find_gitignore_gaps(root)
+    if use_json:
+        advisories = advisory_records(stray_dirs, gaps)
+        if advisories:
+            json_output["advisories"] = advisories
+    else:
+        for stray in stray_dirs:
+            print(format_stray_sdd_warning(stray))
+        if gaps is not None:
+            print(format_gitignore_warning(gaps))
+        if stray_dirs or gaps is not None:
+            print()
 
     if use_json:
         if all_passed and not has_any_warnings:
@@ -2547,11 +2602,10 @@ def main():
     # dispatch. Uses _resolve_marker_root_and_key(...)[0] — the SAME write-side
     # root the run's marker ops use — NOT raw arch_find_project_root, which would
     # sweep an unrelated .sdd/ under a non-ancestor --project-root (AD1).
-    atexit.register(
-        sweep_sdd_cruft,
-        _resolve_marker_root_and_key(spec_dir, project_root)[0],
-        findings_scope=f"sdd/{Path(spec_dir).name}",
-    )
+    # The exit sweep never touches panel-findings/ (Set 1, R1). `marker_root`
+    # is computed once and reused by --approve's findings removal.
+    marker_root = _resolve_marker_root_and_key(spec_dir, project_root)[0]
+    atexit.register(sweep_sdd_cruft, marker_root)
 
     # Mode dispatch (audit R3.2). The mode flags are argparse-mutually-exclusive,
     # so at most one of these is set; each handler returns a process exit code.
@@ -2561,7 +2615,7 @@ def main():
     if args.restore_anchor:
         sys.exit(_handle_restore_anchor(spec_dir, project_root))
     if args.approve:
-        sys.exit(_handle_approve(args, spec_dir, project_root))
+        sys.exit(_handle_approve(args, spec_dir, project_root, marker_root=marker_root))
     if args.completion_gate:
         sys.exit(_handle_completion_gate(args, spec_dir, project_root))
     if args.set_language:

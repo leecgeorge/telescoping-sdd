@@ -521,10 +521,13 @@ def test_registration_after_guards_uses_resolver():
     `sys.exit(2)`/`parser.error(...)` guard in `main()`."""
     for path in (_VS_PATH, _VB_PATH):
         main_src = _main_source(path)
-        m = re.search(r"atexit\.register\(", main_src)
-        assert m, f"atexit.register(...) not found in {path.name} main()"
+        reg = re.search(r"atexit\.register\(sweep_sdd_cruft, marker_root\)", main_src)
+        assert reg, f"atexit.register(sweep_sdd_cruft, marker_root) not found in {path.name} main()"
+        m = re.search(r"\bmarker_root = ", main_src)
+        assert m and m.start() < reg.start(), (
+            f"{path.name}: marker_root must be assigned before the registration"
+        )
         window = main_src[m.start() : m.start() + 250]
-        assert "sweep_sdd_cruft" in window, f"{path.name}: register call lost sweep_sdd_cruft"
         # (i) correct resolver, not the raw walk-less one
         assert "_resolve_marker_root_and_key" in window, (
             f"{path.name}: registration must use _resolve_marker_root_and_key (AD1)"
@@ -543,10 +546,10 @@ def test_registration_after_guards_uses_resolver():
 
 
 # --------------------------------------------------------------------------
-# T3 (context-window-inflow-reduction): panel-findings cleanup pass —
-# findings_scope-scoped, path-safety-guarded, staleness-guarded. NOT gated by
-# the marker lock. See specs/context-window-inflow-reduction/{01_spec,02_design,
-# 03_tasks}.md (design C6, I3, AD3, DR5, DEF-01, DEF-02; HIGH-2, MED-3).
+# Set 1 (findings retention, R1): the exit cleanup never touches
+# panel-findings/. Findings stay until the loop re-entry clear or a successful
+# --approve of their own artifact (findings_removal.py). These replace the
+# context-window-inflow-reduction findings-sweep tests.
 # --------------------------------------------------------------------------
 
 
@@ -564,98 +567,46 @@ def _make_findings(sdd_dir: Path, scope: str, name: str, *, age_secs: float = 10
     return f
 
 
-def test_sweep_removes_only_scoped_findings(sdd_dir, tmp_path):
-    """The run's own subtree *.md are removed and the leaf subdir rmdir'd."""
-    f = _make_findings(sdd_dir, "sdd/feat-a", "spec-p1-critic.md")
-    pending_review.sweep_sdd_cruft(tmp_path, findings_scope="sdd/feat-a")
-    assert not f.exists()
-    assert not (sdd_dir / "panel-findings" / "sdd" / "feat-a").exists()
-    # The intermediate sdd/ parent is rmdir'd only if it too ends empty.
-    assert not (sdd_dir / "panel-findings" / "sdd").exists()
+def _findings_snapshot(sdd_dir: Path) -> dict:
+    pf = sdd_dir / "panel-findings"
+    return {
+        p.relative_to(pf).as_posix(): (p.read_bytes() if p.is_file() else None)
+        for p in sorted(pf.rglob("*"))
+    }
 
 
-def test_sweep_leaves_sibling_feature_findings_untouched(sdd_dir, tmp_path):
-    """DR5: a sibling feature's subtree is never touched."""
-    mine = _make_findings(sdd_dir, "sdd/feat-a", "spec-p1-critic.md")
-    sib = _make_findings(sdd_dir, "sdd/feat-b", "spec-p1-critic.md")
-    pending_review.sweep_sdd_cruft(tmp_path, findings_scope="sdd/feat-a")
-    assert not mine.exists()
-    assert sib.exists()
-    # Sibling non-empty, so the shared sdd/ intermediate must survive.
-    assert (sdd_dir / "panel-findings" / "sdd").is_dir()
+def test_sweep_leaves_findings_in_every_scope_untouched(sdd_dir, tmp_path):
+    """R1 criterion 4: findings and their directories in every scope survive the
+    sweep; the *.tmp and uncontested lock cleanup still runs."""
+    _make_findings(sdd_dir, "sdd/feat-a", "01_spec-p1-critic.md")
+    _make_findings(sdd_dir, "sdd/feat-a", "spec-p1-critic.md", age_secs=1.0)
+    _make_findings(sdd_dir, "sdd/feat-a-bar", "01_spec-p1-critic.md")
+    _make_findings(sdd_dir, "sdd/blueprint", "spec-p1-critic.md")
+    _make_findings(sdd_dir, "blueprint", "02_ARCHITECTURE-p1-architect.md")
+    (sdd_dir / "x.tmp").write_text("t", encoding="utf-8")
+    _lock_path(sdd_dir).write_text("", encoding="utf-8")
+    before = _findings_snapshot(sdd_dir)
+    pending_review.sweep_sdd_cruft(tmp_path)
+    assert _findings_snapshot(sdd_dir) == before
+    assert not (sdd_dir / "x.tmp").exists()
+    assert not _lock_path(sdd_dir).exists()
 
 
-def test_sweep_cross_tier_disjoint_sdd_blueprint_vs_blueprint(sdd_dir, tmp_path):
-    """HIGH-2: an SDD feature literally slugged `blueprint` (grammar-permitted)
-    lives at sdd/blueprint/ and never collides with the blueprint tier's
-    panel-findings/blueprint/."""
-    sdd_bp = _make_findings(sdd_dir, "sdd/blueprint", "spec-p1-critic.md")
-    tier_bp = _make_findings(sdd_dir, "blueprint", "PLAN-p1-critic.md")
-    pending_review.sweep_sdd_cruft(tmp_path, findings_scope="sdd/blueprint")
-    assert not sdd_bp.exists()
-    assert tier_bp.exists()  # the blueprint TIER subtree is untouched
-
-
-def test_sweep_lexical_prefix_sibling_not_deleted(sdd_dir, tmp_path):
-    """`sdd/foo` must not delete `sdd/foo-bar/` (path-JOIN, not string-prefix)."""
-    mine = _make_findings(sdd_dir, "sdd/foo", "spec-p1-critic.md")
-    prefix_sib = _make_findings(sdd_dir, "sdd/foo-bar", "spec-p1-critic.md")
-    pending_review.sweep_sdd_cruft(tmp_path, findings_scope="sdd/foo")
-    assert not mine.exists()
-    assert prefix_sib.exists()
-
-
-def test_sweep_skips_unsafe_findings_scope(sdd_dir, tmp_path):
-    """MED-3: an absolute path, a `..` segment, or an empty component skips the
-    panel-findings pass entirely (never widens/misdirects)."""
-    f = _make_findings(sdd_dir, "sdd/foo", "spec-p1-critic.md")
-    for unsafe in ("/sdd/foo", "sdd/../foo", "..", "sdd//foo", ""):
-        pending_review.sweep_sdd_cruft(tmp_path, findings_scope=unsafe)
-    assert f.exists(), "no unsafe scope may delete a real findings file"
-
-
-def test_sweep_skips_recently_modified_file(sdd_dir, tmp_path):
-    """Staleness guard: a file modified within the window is skipped (best-effort)."""
-    recent = _make_findings(sdd_dir, "sdd/feat-a", "spec-p1-critic.md", age_secs=1.0)
-    pending_review.sweep_sdd_cruft(tmp_path, findings_scope="sdd/feat-a")
-    assert recent.exists()
-    # Dir not rmdir'd because the recent file kept it non-empty.
-    assert (sdd_dir / "panel-findings" / "sdd" / "feat-a").is_dir()
-
-
-def test_sweep_early_returns_when_panel_findings_absent(sdd_dir, tmp_path):
-    """DEF-02 safety: panel-findings/ absent (pre-feature repo) → clean early
-    return; the *.tmp cleanup still runs."""
-    (sdd_dir / "junkAAAA.tmp").write_text("j", encoding="utf-8")
-    assert not (sdd_dir / "panel-findings").exists()
-    pending_review.sweep_sdd_cruft(tmp_path, findings_scope="sdd/feat-a")  # no raise
-    assert not (sdd_dir / "junkAAAA.tmp").exists()
-
-
-def test_sweep_skips_panel_findings_when_scope_none(sdd_dir, tmp_path):
-    """findings_scope=None (or absent) skips the panel-findings pass entirely."""
-    f = _make_findings(sdd_dir, "sdd/feat-a", "spec-p1-critic.md")
-    pending_review.sweep_sdd_cruft(tmp_path)              # default None
-    assert f.exists()
-    pending_review.sweep_sdd_cruft(tmp_path, findings_scope=None)
-    assert f.exists()
-
-
-def test_sweep_blueprint_scope_one_level_rmdir(sdd_dir, tmp_path):
-    """DEF-01: the blueprint tier writes directly under panel-findings/blueprint/
-    (no intermediate sdd/ parent); the one-level leaf is rmdir'd when empty."""
-    f = _make_findings(sdd_dir, "blueprint", "PLAN-p1-critic.md")
-    pending_review.sweep_sdd_cruft(tmp_path, findings_scope="blueprint")
-    assert not f.exists()
-    assert not (sdd_dir / "panel-findings" / "blueprint").exists()
-    # panel-findings/ itself is NEVER removed (may host other tiers/features).
-    # It is empty here, so it may or may not survive — assert only that the
-    # sweep did not raise and the leaf is gone (above).
+def test_sweep_has_no_findings_scope_parameter():
+    """C3 signature: exactly one parameter, `marker_root`; the findings sweep and
+    its staleness window are gone; the blueprint_common re-export still resolves."""
+    sig = inspect.signature(pending_review.sweep_sdd_cruft)
+    assert list(sig.parameters) == ["marker_root"]
+    assert not hasattr(pending_review, "STALE_WINDOW_SECS")
+    assert not hasattr(pending_review, "_sweep_panel_findings")
+    src = Path(pending_review.__file__).read_text(encoding="utf-8")
+    assert not re.search(r"^import time$", src, re.M)
+    assert blueprint_common.sweep_sdd_cruft is pending_review.sweep_sdd_cruft
 
 
 def test_sweep_tmp_and_lock_behavior_unchanged(sdd_dir, tmp_path):
-    """Regression: passing findings_scope does not disturb the marker-lock-gated
-    *.tmp/lock cleanup; both passes run, and neither marker file is touched."""
+    """Regression: the marker-lock-gated *.tmp/lock cleanup runs as before, the
+    findings survive, and neither marker file is touched."""
     (sdd_dir / "tmpZZZZ.tmp").write_text("z", encoding="utf-8")
     _lock_path(sdd_dir).write_text("", encoding="utf-8")
     arch = sdd_dir / "architecture.json"
@@ -663,43 +614,50 @@ def test_sweep_tmp_and_lock_behavior_unchanged(sdd_dir, tmp_path):
     pr = sdd_dir / "pending-review.json"
     pr.write_text("{}\n", encoding="utf-8")
     findings = _make_findings(sdd_dir, "sdd/feat-a", "spec-p1-critic.md")
-    pending_review.sweep_sdd_cruft(tmp_path, findings_scope="sdd/feat-a")
+    pending_review.sweep_sdd_cruft(tmp_path)
     assert not (sdd_dir / "tmpZZZZ.tmp").exists()   # tmp swept
     assert not _lock_path(sdd_dir).exists()         # lock reclaimed
-    assert not findings.exists()                    # findings swept
+    assert findings.exists()                        # findings kept (R1)
     assert arch.read_text() == '{"language": "python"}\n'   # untouched
     assert pr.read_text() == "{}\n"                          # untouched
 
 
-def test_sweep_findings_scope_is_keyword_only():
-    """I3 signature: findings_scope is keyword-only with an Optional[str]=None default."""
-    sig = inspect.signature(pending_review.sweep_sdd_cruft)
-    assert "findings_scope" in sig.parameters
-    p = sig.parameters["findings_scope"]
-    assert p.kind is inspect.Parameter.KEYWORD_ONLY
-    assert p.default is None
+def test_validators_register_sweep_without_findings_scope():
+    """Neither validator's main() passes a findings scope to the exit sweep."""
+    for path in (_VS_PATH, _VB_PATH):
+        main_src = _main_source(path)
+        assert "findings_scope" not in main_src, path.name
+        assert "atexit.register(sweep_sdd_cruft, marker_root)" in main_src, path.name
 
 
-# --------------------------------------------------------------------------
-# T3 wiring: both validators pass a tier-qualified findings_scope to
-# sweep_sdd_cruft at exit (design C6/I3; DEF-01 blueprint one-level).
-# --------------------------------------------------------------------------
+def test_validate_spec_plain_run_keeps_old_findings(tmp_path):
+    """R1: plain validation (exit 0 and exit 1) keeps old findings in its own
+    scope and still removes the orphan *.tmp."""
+    ok_dir = _valid_spec_dir(tmp_path)
+    keep = _make_findings(tmp_path / ".sdd", "sdd/cleanup-ok", "spec-p1-critic.md")
+    orphan = _plant_orphan(tmp_path)
+    cp = _run_vs(str(ok_dir), "--project-root", str(tmp_path))
+    assert cp.returncode == 0, cp.stdout + cp.stderr
+    assert keep.exists() and not orphan.exists()
+
+    bad_dir = _minimal_spec_dir(tmp_path)
+    keep_bad = _make_findings(tmp_path / ".sdd", f"sdd/{bad_dir.name}", "spec-p1-critic.md")
+    orphan = _plant_orphan(tmp_path)
+    cp = _run_vs(str(bad_dir), "--project-root", str(tmp_path))
+    assert cp.returncode == 1, cp.stdout + cp.stderr
+    assert keep_bad.exists() and not orphan.exists()
 
 
-def test_validate_spec_wires_sdd_findings_scope():
-    """validate_spec.py registers the sweep with findings_scope=`sdd/<dir-name>`."""
-    src = _VS_PATH.read_text(encoding="utf-8")
-    assert "findings_scope=f\"sdd/{Path(spec_dir).name}\"" in src, (
-        "validate_spec.py must pass a tier-qualified sdd/<spec-dir-basename> scope"
-    )
-
-
-def test_validate_blueprint_wires_blueprint_findings_scope():
-    """validate_blueprint.py registers the sweep with findings_scope='blueprint'."""
-    src = _VB_PATH.read_text(encoding="utf-8")
-    assert 'findings_scope="blueprint"' in src, (
-        "validate_blueprint.py must pass the literal 'blueprint' tier scope (DEF-01)"
-    )
+def test_validate_blueprint_plain_run_keeps_old_findings(tmp_path):
+    """R1: the blueprint validator's plain run keeps old blueprint findings."""
+    bp = tmp_path / "blueprint"
+    bp.mkdir()
+    (bp / "SCOPE.md").write_text("# Scope\n\nbody\n", encoding="utf-8")
+    keep = _make_findings(tmp_path / ".sdd", "blueprint", "SCOPE-p1-critic.md")
+    orphan = _plant_orphan(tmp_path)
+    cp = _run_vb(str(bp), "--project-root", str(tmp_path))
+    assert cp.returncode in (0, 1), cp.stdout + cp.stderr
+    assert keep.exists() and not orphan.exists()
 
 
 # --------------------------------------------------------------------------
@@ -744,7 +702,7 @@ def _tree_hash(d: Path) -> str:
 def test_sweep_sdd_cruft_leaves_scratch_unchanged(tmp_path):
     scratch = _populate_scratch(tmp_path)
     before = _tree_hash(scratch)
-    pending_review.sweep_sdd_cruft(tmp_path, findings_scope="sdd/feat-x")
+    pending_review.sweep_sdd_cruft(tmp_path)
     assert _tree_hash(scratch) == before
 
 
