@@ -156,6 +156,18 @@ import project_link  # noqa: E402
 import project_registry  # noqa: E402
 from run_state import derive_run_state, format_run_state, safe_print  # noqa: E402
 from reset_checkpoint import emit_reset_checkpoint  # noqa: E402
+from findings_removal import (  # noqa: E402
+    findings_scope,
+    format_findings_removal,
+    remove_artifact_findings,
+)
+from working_state_checks import (  # noqa: E402
+    advisory_records,
+    find_gitignore_gaps,
+    find_stray_sdd_dirs,
+    format_gitignore_warning,
+    format_stray_sdd_warning,
+)
 
 # Stack vocabulary the blueprint may declare. Mirrors validate_spec.py's
 # LANGUAGE_PROFILES keys; kept as a literal here (project-blueprint does not
@@ -2167,6 +2179,8 @@ def _handle_run_state(args, blueprint_dir: Path, project_root: Optional[Path]) -
         marker_root = _resolve_marker_root_and_key(blueprint_dir, project_root)[0]
         if getattr(args, "output", "text") == "json":
             safe_print("note: --run-state emits text only this cycle")
+        for stray in find_stray_sdd_dirs(blueprint_dir, tier="blueprint", explicit_root=project_root):
+            safe_print(format_stray_sdd_warning(stray))
         state = derive_run_state(
             tier="blueprint",
             artifact_dir=blueprint_dir,
@@ -2186,13 +2200,26 @@ def _handle_run_state(args, blueprint_dir: Path, project_root: Optional[Path]) -
         return 0
 
 
-def _handle_approve(args, blueprint_dir: Path, project_root: Optional[Path]) -> int:
+def _handle_approve(
+    args, blueprint_dir: Path, project_root: Optional[Path], *, marker_root: Optional[Path] = None
+) -> int:
     """`--approve {scope,architecture,plan}` mode (audit R3.2 — extracted from main).
 
     Gates on the matching phase validator (Decision E), surfaces CFC drift/coverage
     WARNs before approve_document refreshes the per-CFC baseline, then stamps.
     Returns an exit code.
+
+    A successful stamp then removes the approved artifact's own panel findings
+    files (Set 1, R2) under the approval's marker root: `marker_root` when given
+    (main() passes the value it computed once), else
+    `_resolve_marker_root_and_key(blueprint_dir, project_root)[0]`. Without
+    `--project-root` that is the root `archive_pass.py --posture-report` prints
+    as `PANEL-SCRATCH: root=`; with an explicit `--project-root` that differs
+    from it, the findings stay under the other root until the next loop
+    re-entry clear (DK5). Removal never changes the exit code.
     """
+    for stray in find_stray_sdd_dirs(blueprint_dir, tier="blueprint", explicit_root=project_root):
+        print(format_stray_sdd_warning(stray))
     file_map = {
         "scope": "SCOPE.md",
         "architecture": "ARCHITECTURE.md",
@@ -2298,6 +2325,18 @@ def _handle_approve(args, blueprint_dir: Path, project_root: Optional[Path]) -> 
     if stamped:
         for line in plan.post_lines:
             print(line)
+        # Set 1 (R2): remove this artifact's own findings files. Every refusal
+        # returned above; the approval is stamped, so nothing here may raise or
+        # change the exit code.
+        try:
+            root = marker_root
+            if root is None:
+                root = _resolve_marker_root_and_key(blueprint_dir, project_root)[0]
+            scope = findings_scope("blueprint", Path(blueprint_dir).resolve())
+            for line in format_findings_removal(remove_artifact_findings(root, scope, target)):
+                print(line)
+        except Exception:  # noqa: BLE001 - best-effort after the stamp
+            pass
         emit_reset_checkpoint("blueprint", args.approve)
     return 0 if stamped else 1
 
@@ -2454,6 +2493,22 @@ def _run_validation(args, blueprint_dir: Path, project_root: Optional[Path]) -> 
             print()
         if not pending_result.passed:
             all_passed = False
+
+    # Set 1 (R5, R6): advisory warnings. They never enter a ValidationResult,
+    # so neither `result` nor the exit code changes.
+    stray_dirs = find_stray_sdd_dirs(blueprint_dir, tier="blueprint", explicit_root=project_root)
+    gaps = find_gitignore_gaps(root)
+    if use_json:
+        advisories = advisory_records(stray_dirs, gaps)
+        if advisories:
+            json_output["advisories"] = advisories
+    else:
+        for stray in stray_dirs:
+            print(format_stray_sdd_warning(stray))
+        if gaps is not None:
+            print(format_gitignore_warning(gaps))
+        if stray_dirs or gaps is not None:
+            print()
 
     if use_json:
         if all_passed and not has_any_warnings:
@@ -2631,11 +2686,10 @@ def main():
     # which would sweep an unrelated .sdd/ under a non-ancestor --project-root
     # (AD1). This also keeps cleanup aligned with _handle_write_arch_config's
     # blueprint_dir.parent write root.
-    atexit.register(
-        sweep_sdd_cruft,
-        _resolve_marker_root_and_key(blueprint_dir, project_root)[0],
-        findings_scope="blueprint",
-    )
+    # The exit sweep never touches panel-findings/ (Set 1, R1). `marker_root`
+    # is computed once and reused by --approve's findings removal.
+    marker_root = _resolve_marker_root_and_key(blueprint_dir, project_root)[0]
+    atexit.register(sweep_sdd_cruft, marker_root)
 
     # Mode dispatch (audit R3.2). The mode flags are argparse-mutually-exclusive,
     # so at most one of these is set; each handler returns a process exit code.
@@ -2651,7 +2705,7 @@ def main():
     if args.run_state:
         sys.exit(_handle_run_state(args, blueprint_dir, project_root))
     if args.approve:
-        sys.exit(_handle_approve(args, blueprint_dir, project_root))
+        sys.exit(_handle_approve(args, blueprint_dir, project_root, marker_root=marker_root))
 
     sys.exit(_run_validation(args, blueprint_dir, project_root))
 

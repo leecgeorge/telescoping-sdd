@@ -428,4 +428,8 @@ def test_panel_log_has_no_consumer_outside_archive_pass():
         if "tests" not in p.relative_to(root).parts
         and "panel-log.jsonl" in p.read_text(encoding="utf-8")
     )
-    assert hits == ["scripts/archive_pass.py"], hits
+    # working_state_checks.py names `.sdd/panel-log.jsonl` only as an ignore
+    # probe and never reads the log. Its owner-symmetry test in
+    # test_findings_retention.py is the compensating guard (importing
+    # archive_pass there would break the leaf layering).
+    assert hits == ["scripts/archive_pass.py", "scripts/working_state_checks.py"], hits

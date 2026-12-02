@@ -256,7 +256,7 @@ def test_blueprint_skill_has_no_tasktick() -> None:
 
 
 # --- Unit C (T3): R2 findings-directory pre-create in step 1 ---------------
-PRECREATE_PHRASE = "mkdir -p .sdd/panel-findings/<findings_scope>/"
+PRECREATE_PHRASE = "mkdir -p '<root>/.sdd/panel-findings/<findings_scope>/'"
 PRECREATE_LEAD = "**Create the findings directory before dispatch:**"
 PRECREATE_REENTRY_PHRASE = "after any loop re-entry clear"
 DISPATCH_INSTRUCTION = "Issue three Agent tool calls"

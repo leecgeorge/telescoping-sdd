@@ -284,6 +284,13 @@ def _build_synthetic_marketplace(tmp_path: Path) -> Path:
     # reset_checkpoint.py is a runtime import of both validators (the reset-at-
     # gate advisory seam); likewise shipped in the shared scripts dir.
     shutil.copy2(src_scripts / "reset_checkpoint.py", dst_scripts / "reset_checkpoint.py")
+    # findings_removal.py and working_state_checks.py are runtime imports of both
+    # validators (Set 1: approval findings removal, stray-.sdd/ and .gitignore
+    # warnings); likewise shipped in the shared scripts dir.
+    shutil.copy2(src_scripts / "findings_removal.py", dst_scripts / "findings_removal.py")
+    shutil.copy2(
+        src_scripts / "working_state_checks.py", dst_scripts / "working_state_checks.py"
+    )
 
     src_validator = (
         _REPO_ROOT / "telescoping-sdd" / "skills" / "project-blueprint" / "scripts"

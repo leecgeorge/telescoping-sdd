@@ -1335,8 +1335,11 @@ def _audit_writes_nothing(tmp_path, tier):
     assert r.returncode == 0, r.stdout
     assert {f: f.read_bytes() for f in files} == before
     assert _snap.snapshot_tree(tmp_path) == snap
-    run(tmp_path, d)  # control: plain validation runs the atexit sweep
+    # Control: plain validation runs the atexit sweep, which removes the
+    # orphan *.tmp but never panel findings (Set 1, R1).
+    run(tmp_path, d)
     assert not files[0].exists()
+    assert files[2].exists()
 
 
 def test_audit_writes_nothing_subprocess_sdd(tmp_path):
