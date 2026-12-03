@@ -26,14 +26,18 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import fnmatch
 import hashlib
 import json
 import os
 import re
+import stat
+import subprocess
 import sys
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 # sys.path bootstrap — skill entry point (audit R3.5: one idiom across entry
 # points). Put telescoping-sdd/scripts/ (the shared helpers, sibling of
@@ -121,7 +125,10 @@ from cfc_parser import (  # noqa: E402
 )
 from arch_config import (  # noqa: E402
     POSTURES,
+    config_path as arch_config_path,
+    find_config_upwards,
     find_project_root as arch_find_project_root,
+    inspect_config,
     resolve_language,
     write_arch_config,
     write_posture,
@@ -151,7 +158,15 @@ from findings_removal import (  # noqa: E402
     format_findings_removal,
     remove_artifact_findings,
 )
+from approval_records import (  # noqa: E402
+    DISPLAY_ARG_MAX,
+    display_arg,
+    display_refusal_text,
+    display_text,
+)
 from working_state_checks import (  # noqa: E402
+    GIT_SCRUB_ENV,
+    GIT_TIMEOUT_SECS,
     advisory_records,
     find_gitignore_gaps,
     find_stray_sdd_dirs,
@@ -474,45 +489,366 @@ def _collect_task_bodies(content: str) -> list:
     return bodies
 
 
-def _find_test_files(project_root: Path, language: str) -> list:
-    """Return test-layout files under project_root matching the language globs
-    (AD7). Generic / unknown languages have no globs → []."""
-    globs = get_profile(language).get("test_file_globs") or []
-    files: list = []
-    for pat in globs:
-        try:
-            files.extend(project_root.rglob(pat))
-        except OSError:
-            continue
-    return files
+# ---------------------------------------------------------------------------
+# Set 5 C2: the R5 existence search
+# ---------------------------------------------------------------------------
+#
+# One breadth-first walk per gate run (AD4). Directories strictly below the
+# search root are pruned before they are listed when they are a static skip
+# (AD1) or, inside a git work tree, git-ignored (AD2); a directory whose own
+# listing holds `pyvenv.cfg` is listed once and then dropped. Directory symlinks
+# are never followed. Only regular files are ever read (AD5).
+
+# AD1: directory names pruned strictly below the search root.
+_SKIP_DIR_NAMES: frozenset = frozenset({".venv", "venv", "node_modules", ".git"})
+# AD1: a directory whose listing holds this entry is a virtual environment.
+_VENV_MARKER = "pyvenv.cfg"
+# AD13: the one git timeout for the search (Set 1's 3.0 s, within the 5 s bound).
+# Read at call time, so tests may monkeypatch it.
+_GIT_TIMEOUT_SECS = GIT_TIMEOUT_SECS
+# AD13 / SEAL-07: pathspec-mode variables scrubbed with GIT_SCRUB_ENV, so an
+# inherited GIT_LITERAL_PATHSPECS (or similar) cannot change how a path is read.
+_GIT_PATHSPEC_ENV = (
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
+)
+# AD2: the most directories sent to one per-depth `check-ignore` call.
+_CHECK_IGNORE_CHUNK = 256
+# O5's fixed text, shared by every git state.
+_NOT_SEARCHED_BASE = (
+    "Not searched:    virtual environments (.venv/, venv/, any directory holding "
+    "pyvenv.cfg), node_modules/, .git/"
+)
+_NOT_SEARCHED_END = '. A test defined only in a directory not searched is reported "Not found".'
 
 
-def _test_name_exists(name: str, language: str, project_root: Path,
-                      preferred_scope: Optional[Path] = None) -> bool:
-    """True if a test function/method named `name` is defined in a test-layout
-    file. Python matches `def <name>`, java matches `<name>(`. Searches
-    `preferred_scope` (the feature's own test dir, if any) first, then repo-wide
-    — a repo-wide-only match is a documented cross-feature-collision boundary
-    (AD9). Returns False (never raises) on OSError. `re.escape` is defence in
-    depth at a self-declared-input boundary."""
-    if language == "java":
-        needle = re.compile(rf"\b{re.escape(name)}\s*\(")
-    else:
-        needle = re.compile(rf"def\s+{re.escape(name)}\b")
-    seen: set = set()
-    scopes = [s for s in (preferred_scope, project_root) if s is not None]
-    for scope in scopes:
-        for f in _find_test_files(scope, language):
-            if f in seen:
-                continue
-            seen.add(f)
-            try:
-                text = f.read_text(encoding="utf-8", errors="ignore")
-            except OSError:
-                return False
-            if needle.search(text):
+def _shown(value) -> str:
+    """A path, config value or git reason as one bounded printable line."""
+    return display_text(str(value), max_len=DISPLAY_ARG_MAX)
+
+
+def _git_timeout_reason() -> str:
+    return f"git timed out after {_GIT_TIMEOUT_SECS}s"
+
+
+def _search_git_env() -> dict:
+    scrub = set(GIT_SCRUB_ENV) | set(_GIT_PATHSPEC_ENV)
+    env = {k: v for k, v in os.environ.items() if k not in scrub}
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    return env
+
+
+def _run_search_git(cwd: Path, args: list, stdin: Optional[bytes] = None):
+    """AD13's runner: (CompletedProcess, None) or (None, reason).
+
+    Scrubbed environment, no optional locks, no fsmonitor, bytes I/O, both
+    streams captured (nothing from git reaches the gate's output), and a
+    timeout of `_GIT_TIMEOUT_SECS`.
+    """
+    cmd = ["git", "-C", str(cwd), "-c", "core.fsmonitor=false", *args]
+    try:
+        proc = subprocess.run(
+            cmd,
+            env=_search_git_env(),
+            input=stdin if stdin is not None else None,
+            stdin=None if stdin is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=_GIT_TIMEOUT_SECS,
+        )
+    except FileNotFoundError:
+        return None, "git not found on PATH"
+    except subprocess.TimeoutExpired:
+        return None, _git_timeout_reason()
+    except (OSError, UnicodeError, subprocess.SubprocessError) as exc:
+        return None, f"git could not be run ({exc.__class__.__name__})"
+    return proc, None
+
+
+@dataclass(frozen=True)
+class GitIgnoreStatus:
+    """DM2. Whether git-ignore pruning applies to this run's search.
+
+    `state`: `applied`, `not-a-work-tree`, `undeterminable` or `root-ignored`.
+    `reason` is set for `undeterminable` and `root-ignored`; `toplevel` for
+    `applied` and `root-ignored`.
+    """
+
+    state: str
+    reason: Optional[str] = None
+    toplevel: Optional[Path] = None
+
+
+def _read_regular_file(path: Path) -> Optional[str]:
+    """The file's text, or None when it cannot be read or is not a regular file.
+
+    The open is non-blocking where the platform has `O_NONBLOCK`, and the
+    descriptor is checked with `fstat` before any read, so a FIFO, socket or
+    device (including one swapped in after the directory was listed, or the
+    target of a file symlink) is closed unread and never blocks (AD5).
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            return None
+        with os.fdopen(fd, "rb") as fh:
+            data = fh.read()
+    except OSError:
+        return None
+    return data.decode("utf-8", errors="ignore")
+
+
+class ExistenceSearch:
+    """C2 / DM4. Answers "is test `<name>` defined under the search root?".
+
+    `prepare()` walks the tree once and lists the candidate test files;
+    `exists()` reads each candidate at most once per run and matches today's
+    needle (`def <name>` for python, `<name>(` for java).
+    """
+
+    def __init__(self, search_root: Path, language: str) -> None:
+        """No I/O. `search_root` is used as given: the gate passes main()'s
+        already-resolved --project-root."""
+        self.root = Path(search_root)
+        self.language = language
+        self.status: Optional[GitIgnoreStatus] = None
+        self.candidates: Optional[list] = None
+        self._texts: dict = {}
+        self._git_on = False
+        self._no_git: set = set()  # nested repositories and their descendants
+        globs = get_profile(language).get("test_file_globs") or []
+        self._name_globs = [g[3:] if g.startswith("**/") else g for g in globs]
+        if language == "java":
+            self._needle = lambda name: re.compile(rf"\b{re.escape(name)}\s*\(")
+        else:
+            self._needle = lambda name: re.compile(rf"def\s+{re.escape(name)}\b")
+
+    # -- DM2 probe -------------------------------------------------------
+
+    def _has_git_entry(self) -> bool:
+        """A `.git` entry (directory or file) at or above the root, any height."""
+        d = self.root
+        while True:
+            if os.path.lexists(d / ".git"):
                 return True
-    return False
+            if d.parent == d:
+                return False
+            d = d.parent
+
+    def probe(self) -> GitIgnoreStatus:
+        """Determine DM2 once and cache it. Never raises."""
+        if self.status is None:
+            self.status = self._probe()
+        return self.status
+
+    def _probe(self) -> GitIgnoreStatus:
+        """AD2's root rules: at most two git calls (rev-parse, then a root
+        check-ignore with --no-index when the root is below the toplevel)."""
+        if not self._has_git_entry():
+            return GitIgnoreStatus("not-a-work-tree")
+
+        def undeterminable(reason: str) -> GitIgnoreStatus:
+            return GitIgnoreStatus("undeterminable", reason=reason)
+
+        try:
+            proc, err = _run_search_git(
+                self.root, ["rev-parse", "--show-toplevel", "--show-prefix"]
+            )
+            if err:
+                return undeterminable(err)
+            if proc.returncode != 0:
+                return undeterminable(f"git rev-parse exited {proc.returncode}")
+            out = proc.stdout
+            # Exactly two newline-terminated lines: the toplevel, then the prefix
+            # (empty at the toplevel). Split the raw bytes on b"\n" (SEAL-23).
+            lines = out[:-1].split(b"\n") if out.endswith(b"\n") else []
+            if len(lines) != 2 or not lines[0]:
+                return undeterminable("git rev-parse returned unexpected output")
+            toplevel = Path(os.fsdecode(lines[0]))
+            prefix = os.fsdecode(lines[1])
+            if not toplevel.is_dir():
+                return undeterminable("git rev-parse returned unexpected output")
+            if not prefix:
+                return GitIgnoreStatus("applied", toplevel=toplevel)
+            proc, err = _run_search_git(
+                toplevel, ["check-ignore", "-q", "--no-index", "--", f"./{prefix}"]
+            )
+            if err:
+                return undeterminable(err)
+            if proc.returncode == 0:
+                return GitIgnoreStatus(
+                    "root-ignored", reason="the search root is git-ignored",
+                    toplevel=toplevel,
+                )
+            if proc.returncode == 1:
+                return GitIgnoreStatus("applied", toplevel=toplevel)
+            return undeterminable(f"git check-ignore exited {proc.returncode}")
+        except (OSError, UnicodeError, ValueError) as exc:
+            return undeterminable(f"git output could not be read ({exc.__class__.__name__})")
+
+    def header_lines(self) -> list:
+        """O4 and O5 for the probed status (calls probe() if needed)."""
+        status = self.probe()
+        root = _shown(self.root)
+        o5 = _NOT_SEARCHED_BASE
+        if status.state == "applied":
+            o5 += ", git-ignored directories"
+        elif status.state == "undeterminable":
+            o5 += (
+                ". Git-ignored directories were not skipped because their ignore "
+                f"rules could not be determined ({_shown(status.reason)}); make git "
+                f"runnable for {root} and re-run to skip them"
+            )
+        elif status.state == "root-ignored":
+            o5 += (
+                ". Git-ignored directories were not skipped because the search "
+                "root is itself git-ignored"
+            )
+        o5 += _NOT_SEARCHED_END
+        return [f"Search root:     {root}", o5]
+
+    # -- the walk --------------------------------------------------------
+
+    def _is_candidate_name(self, name: str) -> bool:
+        return any(fnmatch.fnmatchcase(name, g) for g in self._name_globs)
+
+    def _list(self, directory: Path) -> Optional[list]:
+        try:
+            with os.scandir(directory) as it:
+                return list(it)
+        except OSError:
+            return None
+
+    def _check_ignore_chunk(self, chunk: list) -> tuple:
+        """(set of ignored directories, None) or (None, failure reason)."""
+        sent: dict = {}
+        for d in chunk:
+            sent["./" + d.relative_to(self.root).as_posix()] = d
+        payload = b"".join(os.fsencode(k) + b"\0" for k in sent)
+        proc, err = _run_search_git(
+            self.root, ["check-ignore", "--stdin", "-z"], stdin=payload
+        )
+        if err:
+            return None, err
+        if proc.returncode not in (0, 1):
+            return None, f"git check-ignore exited {proc.returncode}"
+        out = proc.stdout
+        malformed = "git check-ignore returned unexpected output"
+        if not out:
+            return (set(), None) if proc.returncode == 1 else (None, malformed)
+        if proc.returncode != 0 or not out.endswith(b"\0"):
+            return None, malformed
+        ignored: set = set()
+        for item in out[:-1].split(b"\0"):
+            d = sent.get(os.fsdecode(item))
+            if d is None:
+                return None, malformed
+            ignored.add(d)
+        return ignored, None
+
+    def _prune_ignored(self, directories: list) -> tuple:
+        """AD2's per-depth pruning: (kept directories, O5b notes).
+
+        Sends this depth's admitted directories to `git check-ignore --stdin -z`
+        (without --no-index, so a directory holding a tracked file is kept), in
+        chunks of `_CHECK_IGNORE_CHUNK`. A directory holding its own `.git` entry
+        is a boundary: it is judged by the outer repository, its descendants are
+        never sent. The first failure or malformed answer ends git use for the
+        run; prunes already decided stay in force (SEAL-15).
+        """
+        if not self._git_on:
+            return directories, []
+        to_send: list = []
+        for d in directories:
+            if d.parent in self._no_git:
+                self._no_git.add(d)
+                continue
+            to_send.append(d)
+            if os.path.lexists(d / ".git"):
+                self._no_git.add(d)
+        ignored: set = set()
+        notes: list = []
+        try:
+            for i in range(0, len(to_send), _CHECK_IGNORE_CHUNK):
+                found, err = self._check_ignore_chunk(to_send[i : i + _CHECK_IGNORE_CHUNK])
+                if err:
+                    self._git_on = False
+                    notes.append(
+                        "Note: git-ignore rules could not be determined part-way "
+                        f"through the search ({_shown(err)}); directories not yet "
+                        "checked were searched without git-ignore skipping."
+                    )
+                    break
+                ignored |= found
+        except (OSError, UnicodeError, ValueError) as exc:
+            self._git_on = False
+            notes.append(
+                "Note: git-ignore rules could not be determined part-way through "
+                f"the search (git output could not be read ({exc.__class__.__name__})); "
+                "directories not yet checked were searched without git-ignore skipping."
+            )
+        return [d for d in directories if d not in ignored], notes
+
+    def prepare(self) -> list:
+        """Walk the tree once (AD1, AD2, AD5) and build the candidates.
+
+        Returns the O5b notes to print (empty or one line). A second call does
+        nothing and returns []. KeyboardInterrupt propagates.
+        """
+        if self.candidates is not None:
+            return []
+        self._git_on = self.probe().state == "applied"
+        candidates: list = []
+        notes: list = []
+        level = [self.root]
+        while level:
+            below: list = []
+            for directory in level:
+                entries = self._list(directory)
+                if entries is None:
+                    continue
+                if directory != self.root and any(e.name == _VENV_MARKER for e in entries):
+                    continue  # a virtual environment: listed once, then dropped
+                for entry in entries:
+                    try:
+                        is_dir = entry.is_dir(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if is_dir:
+                        if entry.name not in _SKIP_DIR_NAMES:
+                            below.append(Path(entry.path))
+                    elif self._is_candidate_name(entry.name):
+                        candidates.append(Path(entry.path))
+            level, more = self._prune_ignored(below)
+            notes.extend(more)
+        self.candidates = candidates
+        return notes
+
+    # -- lookups ---------------------------------------------------------
+
+    def exists(self, name: str) -> bool:
+        """True iff today's needle for `name` matches a candidate file's text.
+
+        Precondition: prepare() has run (RuntimeError otherwise). Each
+        candidate is read at most once per run; unreadable files are skipped.
+        """
+        if self.candidates is None:
+            raise RuntimeError("ExistenceSearch.exists() called before prepare()")
+        needle = self._needle(name)
+        for path in self.candidates:
+            if path not in self._texts:
+                self._texts[path] = _read_regular_file(path)
+            text = self._texts[path]
+            if text is not None and needle.search(text):
+                return True
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -1474,42 +1810,328 @@ def validate_tasks(
     return result
 
 
+# R3 / AD8: the two stacks' test-name forms, as bare names (no backticks).
+_PY_TEST_NAME = re.compile(r"test_\w+")
+_JAVA_TEST_NAME = re.compile(r"test[a-zA-Z0-9]+|[a-zA-Z0-9]+Test")
+
+
+def _declared_test_names(task_bodies: list) -> list:
+    """I4. AD8's declared tests: the distinct backticked names matched by the
+    python or java `test_name_pattern` in the `**Tests:**` field of a
+    code-touching task with no R4 override. First-seen order is task order,
+    then position in the field text, both patterns merged (SEAL-24). Pure."""
+    patterns = [
+        LANGUAGE_PROFILES[lang]["test_name_pattern"] for lang in ("python", "java")
+    ]
+    seen: list = []
+    for _tid, body in task_bodies:
+        if not _is_code_touching(body) or _r4_override_reason(body) is not None:
+            continue
+        field = _extract_tests_field(body)
+        hits = sorted(
+            (m.start(), m.group(0)) for pat in patterns for m in pat.finditer(field)
+        )
+        for _pos, tok in hits:
+            name = tok.strip("`")
+            if name.endswith("()"):
+                name = name[:-2]
+            if name not in seen:
+                seen.append(name)
+    return seen
+
+
+def _suggested_language(declared: list) -> str:
+    """I5. "java" when every name matches only the java form, else "python"."""
+    if declared and all(
+        _JAVA_TEST_NAME.fullmatch(n) and not _PY_TEST_NAME.fullmatch(n)
+        for n in declared
+    ):
+        return "java"
+    return "python"
+
+
+def _set_language_parts(spec_dir: Path) -> list:
+    return [sys.executable, str(Path(__file__).resolve()), str(spec_dir)]
+
+
+def _set_language_command(spec_dir: Path, language: str) -> Optional[str]:
+    """I6. `<python> <abs validate_spec.py> <spec_dir> --set-language <lang>`,
+    each path quoted by `display_arg`; no --project-root. None when
+    `display_arg` refuses any path. Pure."""
+    quoted = [display_arg(part).quoted for part in _set_language_parts(spec_dir)]
+    if any(q is None for q in quoted):
+        return None
+    return " ".join([*quoted, "--set-language", language])
+
+
+def _set_language_clause(spec_dir: Path, language: str, lead: str) -> str:
+    """`<lead><command>`, or the refusal text when no command can be printed."""
+    cmd = _set_language_command(spec_dir, language)
+    if cmd is not None:
+        return f"{lead}{cmd}"
+    for part in _set_language_parts(spec_dir):
+        refused = display_arg(part)
+        if refused.quoted is None:
+            return (
+                f"No command is printed: {_shown(part)} "
+                f"{display_refusal_text(part, refused.reason)}."
+            )
+    return f"{lead}{cmd}"  # unreachable: some part was refused
+
+
+def _fallback_detail(spec_dir: Path, project_root: Path, declared: list) -> str:
+    """O7's six elements, in order (DEF-05)."""
+    parts = [
+        "The R5 existence check was not run: the stack fell back to generic, but "
+        f"tasks declare {len(declared)} test name(s) (first: `{declared[0]}`).",
+        "No usable .sdd/architecture.json and no python or java marker was found "
+        f"from the spec's project (searched upward from {_shown(spec_dir)}).",
+    ]
+    ins = inspect_config(find_config_upwards(spec_dir), LANGUAGE_PROFILES.keys())
+    if ins.state == "unusable":
+        parts.append(
+            f"{_shown(ins.path)} was found but is unusable ({_shown(ins.reason)})."
+        )
+        if not ins.rewritable:
+            parts.append("Fix or delete it before running the command below.")
+    parts += [
+        f"--project-root {_shown(project_root)} only sets where tests are searched; "
+        "it does not set the stack.",
+        "Fix: pass --language for one run, or persist the stack with --set-language "
+        "(use generic if the project is neither python nor java).",
+        "Earlier releases passed this run as skipped; it now fails so an unchecked "
+        "gate cannot pass.",
+        _set_language_clause(spec_dir, _suggested_language(declared), "Run: "),
+    ]
+    return " ".join(parts)
+
+
+def _generic_source_text(spec_dir: Path, source: str) -> str:
+    if source == "config":
+        path = find_config_upwards(spec_dir)
+        return f"persisted config {_shown(path)}" if path else "persisted config"
+    if source == "auto-detect":
+        return "auto-detect"
+    return "--language"
+
+
+@dataclass(frozen=True)
+class StackMismatch:
+    """DM3. What in --project-root disagrees with the spec's project.
+
+    `sources`: ((path, language), ...), at least one entry: the --project-root
+    config when it is usable, otherwise each disagreeing marker path.
+    `resolved_source` is `config` or `auto-detect`, never `flag`.
+    `resolved_config` is the spec-side config path iff the source is `config`.
+    """
+
+    sources: tuple
+    resolved_language: str
+    resolved_source: str
+    resolved_config: Optional[Path]
+
+
+def _stack_mismatch(
+    spec_dir: Path,
+    project_root: Path,
+    language: str,
+    source: str,
+) -> Optional[StackMismatch]:
+    """I7 / AD7. None when the stack came from --language, nothing in
+    `project_root` disagrees, or a marker or config check raises. A usable
+    --project-root config wins over its markers (R2 #7). Marker paths come from
+    LANGUAGE_PROFILES, checked directly in `project_root` with the tests
+    `_matching_languages` applies. Never prints (never calls _pick_language);
+    never raises."""
+    if source == "flag":
+        return None
+    try:
+        cfg = arch_config_path(project_root)
+        ins = inspect_config(cfg if cfg.is_file() else None, LANGUAGE_PROFILES.keys())
+        sources: list = []
+        if ins.state == "usable":
+            if ins.language != language:
+                sources.append((cfg, ins.language))
+        else:
+            for lang, profile in LANGUAGE_PROFILES.items():
+                if lang == language:
+                    continue
+                for marker in profile["project_markers"]:
+                    if (project_root / marker).exists():
+                        sources.append((project_root / marker, lang))
+                for marker in profile["dir_markers"]:
+                    if (project_root / marker).is_dir():
+                        sources.append((project_root / marker, lang))
+        if not sources:
+            return None
+        resolved_config = find_config_upwards(spec_dir) if source == "config" else None
+        return StackMismatch(tuple(sources), language, source, resolved_config)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _format_stack_mismatch(mismatch: StackMismatch, spec_dir: Path) -> str:
+    """O3's detail: every disagreeing source, the spec-side resolution, and
+    the `run: <I6 command>` clause or its refusal form (DEF-15, SEAL-08/26)."""
+    indicated = "; ".join(
+        f"{_shown(path)} indicates {lang}" for path, lang in mismatch.sources
+    )
+    where = mismatch.resolved_source
+    if mismatch.resolved_source == "config" and mismatch.resolved_config is not None:
+        where += f", {_shown(mismatch.resolved_config)}"
+    first_lang = mismatch.sources[0][1]
+    parts = [
+        f"{indicated}.",
+        f"The spec's project resolves {mismatch.resolved_language} (from {where}), "
+        "and the gate uses that: --project-root only sets where tests are searched.",
+    ]
+    spec_cfg = find_config_upwards(spec_dir)
+    if spec_cfg is not None:
+        ins = inspect_config(spec_cfg, LANGUAGE_PROFILES.keys())
+        if not ins.rewritable:
+            parts.append(f"Fix or delete {_shown(spec_cfg)} before running the command.")
+    remove = ", ".join(_shown(path) for path, _lang in mismatch.sources)
+    clause = _set_language_clause(spec_dir, first_lang, "run: ")
+    if clause.startswith("run: "):
+        parts.append(
+            f"If {first_lang} is right for this spec, {clause}; otherwise ignore "
+            f"this warning or remove {remove}."
+        )
+    else:
+        parts.append(
+            f"If {first_lang} is right for this spec, persist it with --set-language. "
+            f"{clause} Otherwise ignore this warning or remove {remove}."
+        )
+    return " ".join(parts)
+
+
+def _not_found_detail(root: Path) -> str:
+    """O6's detail for a declared test the search did not find."""
+    return (
+        f'Not found under {_shown(root)} (see the "Not searched:" line). Next: '
+        "write the test; if it was renamed, update the task's **Tests:** field; "
+        "if it lives in a directory not searched, re-run with --project-root "
+        "naming that directory."
+    )
+
+
 def validate_completion_gate(
     spec_dir: Path,
     project_root: Path,
     language: Optional[str] = None,
     strict_r5: bool = False,
+    *,
+    language_source: str = "flag",
+    search: Optional[ExistenceSearch] = None,
+    result: Optional[ValidationResult] = None,
+    emit: Optional[Callable[[str], None]] = None,
 ) -> ValidationResult:
-    """R5: at the Phase-4 completion gate, verify that the test names declared in
-    each code-touching task's `**Tests:**` field actually exist in the codebase.
+    """I3. R5: at the Phase-4 completion gate, verify that the test names
+    declared in each code-touching task's `**Tests:**` field actually exist.
 
-    Also re-emits the R4 override + AD10 cross-reference audits so both counts
-    surface at the gate (R4 AC#4) — the single `--completion-gate` command is
-    self-contained, no separate plain re-run required.
+    Adds the gate's checks to `result` (a new ValidationResult when None) and
+    returns it. Also re-emits the R4 override + AD10 cross-reference audits so
+    both counts surface at the gate (R4 AC#4).
 
-    `language` is the resolved stack key (passed in by `_handle_completion_gate`,
-    which applies the shared `resolve_language` precedence — NOT bare auto-detect).
-    Generic profiles return a single skip-PASS. Missing tests WARN by default and
-    FAIL under `strict_r5` (AD4). Read-only — no content hash is touched.
+    A search runs when the existence loop will make at least one lookup: the
+    stack has a test_name_pattern, tasks.md resolves to one readable file, and
+    `_extract_test_names` returns at least one name for some code-touching task.
+    Before adding its first check it sends to `emit` the header lines the
+    Output contract assigns to it (O4, O5 and any O5b when a search runs, then
+    the blank line, always), calling prepare() after O5. It builds an
+    ExistenceSearch only when a search runs and `search` is None. `emit=None`
+    discards those lines. Prints nothing itself. Missing tests WARN by default
+    and FAIL under `strict_r5` (AD4). Read-only: no content hash is touched.
+
+    `language_source` is how the stack was chosen (`flag`, `config` or
+    `auto-detect`); in-process callers that pass a language are explicit (AD9).
     """
-    result = ValidationResult()
+    result = ValidationResult() if result is None else result
+    emit = emit if emit is not None else (lambda _line: None)
     profile = get_profile(language)
     pattern = profile["test_name_pattern"]
-    if pattern is None:
+
+    # AD11 / DM5: resolve and read tasks.md on every stack, generic included.
+    # Ambiguity (O9) and an unreadable or undecodable file (O9b) are in-band
+    # FAILs that return before any R3 decision.
+    try:
+        tasks_path = resolve_artifact(spec_dir, "tasks.md")
+    except ArtifactAmbiguityError as exc:
+        emit("")
+        paths = ", ".join(_shown(p) for p in exc.conflicting_paths)
         result.add(
-            "R5: completion-gate skipped",
-            True,
-            "generic profile — no test_name_pattern",
+            "tasks.md resolves to one file",
+            False,
+            f"ambiguous: {paths}; remove all but one and re-run.",
+        )
+        return result
+    try:
+        content = read_file(tasks_path)
+    except (OSError, UnicodeDecodeError) as exc:
+        reason = (
+            "not valid UTF-8"
+            if isinstance(exc, UnicodeDecodeError)
+            else exc.__class__.__name__
+        )
+        emit("")
+        result.add(
+            "tasks.md is readable",
+            False,
+            f"{_shown(tasks_path)}: {reason}; make it readable UTF-8 text and re-run.",
         )
         return result
 
-    tasks_path = resolve_artifact(spec_dir, "tasks.md")
-    content = read_file(tasks_path)
-    result.add("tasks.md exists", content is not None, str(tasks_path))
+    if pattern is None:
+        # AD8 / DM5: on generic, count the declared tests. A fallback with at
+        # least one is O7's FAIL; otherwise O8's skip-PASS says what was skipped.
+        emit("")
+        stack = f"generic stack (from {_generic_source_text(spec_dir, language_source)})"
+        if content is None:
+            result.add(
+                "R5: completion-gate skipped",
+                True,
+                f"{stack} — declared tests: unknown (no tasks.md)",
+            )
+            return result
+        declared = _declared_test_names(_collect_task_bodies(content))
+        if language_source == "auto-detect" and declared:
+            result.add(
+                "R5: completion-gate not run — stack fell back to generic",
+                False,
+                _fallback_detail(spec_dir, project_root, declared),
+            )
+            return result
+        result.add(
+            "R5: completion-gate skipped",
+            True,
+            f"{stack} — {len(declared)} declared test name(s) not checked",
+        )
+        return result
+
     if content is None:
+        emit("")
+        result.add("tasks.md exists", False, str(tasks_path))
         return result
 
     task_bodies = _collect_task_bodies(content)
+    # Each (task, name) the existence loop checks: today's extraction, which
+    # includes names quoted in a `**Tests:** none — <reason>` field (I3).
+    lookups = [
+        (tid, name)
+        for tid, body in task_bodies
+        if _is_code_touching(body)
+        for name in _extract_test_names(body, pattern)
+    ]
+    if lookups:
+        if search is None:
+            search = ExistenceSearch(project_root, language)
+        for line in search.header_lines():
+            emit(line)
+        for note in search.prepare():
+            emit(note)
+    emit("")
+
+    result.add("tasks.md exists", True, str(tasks_path))
 
     # Re-emit the R4 override + AD10 cross-reference audits (both-gates, R4 AC#4).
     _no_test, _bad_override, overrides, crossrefs = _audit_test_requirements(
@@ -1528,28 +2150,18 @@ def validate_completion_gate(
             f"Count: {len(crossrefs)}, tasks: {', '.join(crossrefs)}",
         )
 
-    # R5 existence check: each by-name token of a code-touching task must resolve
-    # to a test definition in a test-layout file. Override/cross-ref tasks yield
-    # zero by-name tokens → nothing to existence-check (their referent task is
-    # checked on its own row). AD9: preferred_scope is None in this centralized
-    # repo (tests are not per-feature) → search repo-wide.
-    any_r5 = False
-    for tid, body in task_bodies:
-        if not _is_code_touching(body):
-            continue
-        names = _extract_test_names(body, pattern)
-        if not names:
-            continue
-        for name in names:
-            any_r5 = True
-            exists = _test_name_exists(name, language, project_root)
-            result.add(
-                f"R5: test function exists — {tid}/{name}",
-                exists,
-                "" if exists else f"Not found under {project_root}",
-                warn_only=not strict_r5,
-            )
-    if not any_r5:
+    # R5 existence check: one exists() call per (task, name), just before its
+    # line is added (AD14's choke point), so a name repeated across tasks
+    # yields one line per task.
+    for tid, name in lookups:
+        found = search.exists(name)
+        result.add(
+            f"R5: test function exists — {tid}/{name}",
+            found,
+            "" if found else _not_found_detail(search.root),
+            warn_only=not strict_r5,
+        )
+    if not lookups:
         result.add(
             "R5: completion-gate — no code-touching tasks with declared tests",
             True,
@@ -2200,36 +2812,69 @@ def _handle_run_state(args, spec_dir: Path, project_root: Optional[Path]) -> int
         return 0
 
 
+def _emit_line(text: str) -> None:
+    """Write one gate line to the current stdout and flush it (AD10)."""
+    print(text, flush=True)
+
+
+class _StreamingResult(ValidationResult):
+    """C5. A ValidationResult that emits each check's `summary()` line the
+    moment it is added, so a killed run keeps every line already decided."""
+
+    def __init__(self, emit: Callable[[str], None]) -> None:
+        super().__init__()
+        self._emit = emit
+
+    def add(self, name: str, passed: bool, detail: str = "", warn_only: bool = False) -> None:
+        super().add(name, passed, detail, warn_only)
+        one = ValidationResult()
+        one.checks.append(self.checks[-1])
+        self._emit(one.summary())
+
+
 def _handle_completion_gate(args, spec_dir: Path, project_root: Path) -> int:
-    """`--completion-gate` mode (R5). Resolves the stack via the shared
-    `resolve_language` precedence — exactly as `_run_validation` does, so R5
-    cannot drift from R3/R4 on the stack — then runs the test-existence
-    cross-check. Returns a process exit code (1 if anything FAILed, else 0;
-    missing tests are WARN by default and only FAIL under `--strict-r5`)."""
-    language, language_source = resolve_language(
-        spec_dir,
-        explicit=args.language,
-        detector=detect_language,
-        known_languages=list(LANGUAGE_PROFILES.keys()),
-        project_root=project_root,
+    """I8. `--completion-gate` mode (R5). Reads `args.language` and
+    `args.strict_r5` only. Resolves the stack from the spec's project through
+    `_resolve_run_language(args, spec_dir, None)` — the call plain validation
+    makes, so R5 cannot drift from R3/R4 on the stack — then runs the
+    test-existence cross-check under `project_root`.
+
+    Every line is flushed as soon as it is known, in the Output contract's
+    order, and the verdict is the last statement: an interrupted run never
+    prints one (no signal handler, no printing `finally`). Returns 1 if
+    anything FAILed, else 0 (missing tests WARN by default, FAIL under
+    `--strict-r5`)."""
+    # R2 / AD6: the stack comes from the spec's project, exactly as plain
+    # validation resolves it; --project-root only sets the search root.
+    language, language_source = _resolve_run_language(args, spec_dir, None)
+    _emit_line(f"Completion gate: {_shown(spec_dir)}")
+    _emit_line(f"Language:        {language} (from {language_source})")
+    result = _StreamingResult(_emit_line)
+    # O3 (AD7): the one check added before the gate function runs, so it
+    # streams in the header block, right after O2.
+    mismatch = _stack_mismatch(spec_dir, project_root, language, language_source)
+    if mismatch is not None:
+        result.add(
+            "Stack: --project-root disagrees with the spec's project",
+            False,
+            _format_stack_mismatch(mismatch, spec_dir),
+            warn_only=True,
+        )
+    validate_completion_gate(
+        spec_dir, project_root, language, strict_r5=args.strict_r5,
+        language_source=language_source, result=result, emit=_emit_line,
     )
-    result = validate_completion_gate(
-        spec_dir, project_root, language, strict_r5=args.strict_r5
-    )
-    print(f"Completion gate: {spec_dir}")
-    print(f"Language:        {language} (from {language_source})\n")
-    print(result.summary())
-    print()
-    if result.passed and not result.has_warnings:
-        print("Completion gate passed.")
-    elif result.passed:
-        print("Completion gate passed with warnings. Review WARN items above.")
-    else:
-        print("Completion gate failed. See FAIL items above.")
+    _emit_line("")
     # Reset-at-gate advisory (R1): terminal, list-free variant — only on a
-    # passing gate (WARN-only counts as passed). Best-effort, never raises.
+    # passing gate (WARN-only counts as passed), just above the verdict.
     if result.passed:
         emit_reset_checkpoint("sdd", "tasks", completion_gate=True)
+    if result.passed and not result.has_warnings:
+        _emit_line("Completion gate passed.")
+    elif result.passed:
+        _emit_line("Completion gate passed with warnings. Review WARN items above.")
+    else:
+        _emit_line("Completion gate failed. See FAIL items above.")
     return 0 if result.passed else 1
 
 
@@ -2436,8 +3081,10 @@ def main():
         "--completion-gate",
         action="store_true",
         help="Phase-4 R5 mode: verify each code-touching task's declared test "
-        "names actually exist in the codebase. Requires --project-root. Missing "
-        "tests WARN by default; add --strict-r5 to make them FAIL.",
+        "names actually exist in the codebase. Requires --project-root, which in "
+        "this mode sets only where tests are searched; the stack comes from the "
+        "spec's project. Missing tests WARN by default; add --strict-r5 to make "
+        "them FAIL.",
     )
     parser.add_argument(
         "--strict-r5",
@@ -2542,7 +3189,9 @@ def main():
         "--project-root",
         type=Path,
         default=None,
-        help="Project root directory for language detection (default: walk up from spec_dir)",
+        help="Project root directory for language detection (default: walk up "
+        "from spec_dir). In --completion-gate mode it sets only where tests are "
+        "searched; the stack comes from the spec's project.",
     )
     parser.add_argument(
         "--output",

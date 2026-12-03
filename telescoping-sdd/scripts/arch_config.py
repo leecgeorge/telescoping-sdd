@@ -41,7 +41,7 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterable, Optional
+from typing import Callable, Iterable, Literal, Optional
 
 # Grammar for the controlled-vocabulary token the blueprint declares in
 # ARCHITECTURE.md (`**Architecture token:** \`generic\``). Lives here, in the
@@ -165,6 +165,96 @@ def _find_config_upwards(spec_dir: Path) -> Optional[Path]:
             break
         search = parent
     return None
+
+
+def find_config_upwards(spec_dir: Path) -> Optional[Path]:
+    """I1 (Set 5). The nearest `.sdd/architecture.json` at or above `spec_dir`
+    (at most `_MAX_WALK_UP` levels), or None: the file `read_arch_config(spec_dir)`
+    reads. Never raises.
+
+    A guarded wrapper, not an alias: `_find_config_upwards` keeps today's
+    behaviour (an `OSError` or a `RuntimeError` from `Path.resolve` on a symlink
+    loop propagates), so `read_arch_config`, `read_posture` and `_config_file`
+    are unchanged. Here either one means "no config found".
+    """
+    try:
+        return _find_config_upwards(spec_dir)
+    except (OSError, RuntimeError):
+        return None
+
+
+@dataclass(frozen=True)
+class ConfigInspection:
+    """DM1 (Set 5). What a `.sdd/architecture.json` means for stack resolution.
+
+    `state` is `usable` exactly when `resolve_language` would return
+    (language, "config") for it. `rewritable` is False exactly when
+    `write_arch_config` would refuse the file (`_load_mergeable`), and True when
+    there is no file. `reason` is set iff `unusable`; `language` iff `usable`.
+    """
+
+    path: Optional[Path]
+    state: Literal["absent", "usable", "unusable"]
+    language: Optional[str]
+    reason: Optional[str]
+    rewritable: bool
+
+
+def _is_rewritable(path: Path) -> bool:
+    """Whether `write_arch_config` would accept the file: the same
+    `_load_mergeable` call it makes, so the two can never disagree."""
+    try:
+        _load_mergeable(path, keep_language=False)
+    except Exception:  # ValueError refusal, or a raise write_arch_config shares
+        return False
+    return True
+
+
+def _unusable_reason(path: Path, known: set) -> tuple[Optional[str], Optional[str]]:
+    """(reason, language): reason None means usable. Applies `read_arch_config`'s
+    tests in its order, then `resolve_language`'s known-language test."""
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return "unreadable", None
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        return "malformed JSON", None
+    if not isinstance(data, dict):
+        return "not a JSON object", None
+    if "schemaVersion" not in data:
+        return "no schemaVersion", None
+    if data["schemaVersion"] != SCHEMA_VERSION:
+        return f"unknown schemaVersion {data['schemaVersion']!r}", None
+    language = data.get("language")
+    if not isinstance(language, str) or not language:
+        return "no language", None
+    if language not in known:
+        return f"unknown language {language!r}", None
+    return None, language
+
+
+def inspect_config(
+    path: Optional[Path], known_languages: Iterable[str]
+) -> ConfigInspection:
+    """I2 (Set 5). Classify `path` (None means absent). Read-only; never raises.
+
+    A file that is not valid UTF-8, a directory at the path and a file that
+    vanished after it was found are `unusable` with reason `unreadable`; JSON
+    nested too deeply to parse is `malformed JSON`.
+    """
+    if path is None:
+        return ConfigInspection(None, "absent", None, None, True)
+    known = set(known_languages)
+    try:
+        reason, language = _unusable_reason(path, known)
+    except Exception:  # defensive: the contract is never-raises
+        reason, language = "unreadable", None
+    rewritable = _is_rewritable(path)
+    if reason is None:
+        return ConfigInspection(path, "usable", language, None, rewritable)
+    return ConfigInspection(path, "unusable", None, reason, rewritable)
 
 
 def _atomic_write_text(target: Path, content: str) -> None:
