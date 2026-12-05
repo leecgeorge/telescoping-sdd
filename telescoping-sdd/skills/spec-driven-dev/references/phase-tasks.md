@@ -18,16 +18,17 @@ When invoking the agent, provide:
 - The task sizing rules (below) and the instruction that every spec requirement and every design component must be covered by at least one task
 - If `blueprint/PLAN.md` (bare or `NN_`-prefixed) exists and contains a `## Cross-Feature Contracts` section, give the agent that **file path** plus the `CFC-N` ids naming this feature (in their Participating features) as an orientation aid, and instruct it to **read the entire `## Cross-Feature Contracts` section from disk** — do not paste or summarize the section into the prompt; the ids highlight the relevant contracts, they do not restrict what the agent reads. The agent's CFC obligation (below) requires this input.
 - A clear instruction to self-review the draft before returning (up to 5 passes, but stop immediately after the first pass that finds no issues — do not keep reviewing once clean), and to use the `Write` tool to write the complete `tasks.md`, including the summary table at the top and phase groupings if there are more than a few tasks, to `specs/F<n>-<slug>/03_tasks.md` and return only the canonical manifest: (1) the path written, (2) the line count, (3) the list of `##` section headings, (4) the open-questions / revision-points list — not the document body
+- The rule that `tasks.md` is terminal: its `## Panel Review` has no `### Deferred dispositions` sub-section (`validate_spec.py` FAILs one), so every panel concern is Addressed, Sealed, Accepted as risk or sent to the user
 - A clear instruction to reproduce the template's exact formatting for structural sections — in particular: task headings must use `### - [ ] T1:` checkbox format, the summary table must use the exact column headers from the template, Open Questions must use `- [ ] Q1:` checkbox format, and the Approval section must be exactly `- [ ] Approved to proceed to implementation` followed by `- **Content Hash:** \`pending\`` (not a table or other format). The agent must read the template file and match its syntax precisely.
 
-**CFC enforcement-task obligation.** For every `### CFC-N` in `blueprint/PLAN.md`'s Cross-Feature Contracts section whose `**Enforcement:**` prose names this feature as the owner (the feature's identifier `F<n>` appears as a bare token, word-boundary), `tasks.md` must contain a task whose deliverable is the verifying artifact named in that Enforcement field (ArchUnit rule, CI grep, integration test, runbook gate, etc.). The task description must include the binding tag `[CFC-N]`. Place the tag at the end of the task title on the checkbox line: `- [ ] <task title naming the artifact> [CFC-N]`. The validator checks for this tag with the whole-number regex `\[CFC-(\d+)\]` — substring matching is not used; `[CFC-1]` and `[CFC-10]` are distinct.
+**CFC enforcement-task obligation.** For every `### CFC-N` in `blueprint/PLAN.md`'s Cross-Feature Contracts section whose `**Enforcement:**` prose names this feature as the owner (the feature's identifier `F<n>` appears as a bare token, word-boundary), `tasks.md` must contain a task whose deliverable is the verifying artifact named in that Enforcement field (ArchUnit rule, CI grep, integration test, runbook gate, etc.). Place the binding tag `[CFC-N]` at the end of the task heading line: `### - [ ] T<k>: <task title naming the artifact> [CFC-N]`; a checkbox bullet in that task's detail block also counts. A tag anywhere else (the Description, the summary table, a code span, a fenced block or an HTML comment) binds nothing and draws a WARN, and a tag on a withdrawn task does not satisfy the obligation. Tags are whole numbers — substring matching is not used; `[CFC-1]` and `[CFC-10]` are distinct.
 
 Each task must include:
 - **Task ID** — Sequential (T1, T2, T3...)
 - **Requirement** — Which spec requirement this implements (R1, R2, etc.)
 - **Description** — What to do in one sentence
 - **Files** — Which files to read (for context), create, or modify
-- **Dependencies** — Which tasks must complete first
+- **Dependencies** — Which tasks must complete first: a bare list, `None` or task identifiers separated by commas (`T1, T2`); qualifiers go in **Description**
 - **Parallel** — Whether this task can run concurrently with other tasks, and which ones (e.g., "Yes (with T3)")
 - **Acceptance Criteria** — GIVEN/WHEN/THEN format, matching the spec style
 - **Tests** — specific test function/method names and what they verify. **Severity is profile- and task-dependent (force-tdd-in-phase-4):**
@@ -40,7 +41,7 @@ Each task must include:
 
 Group tasks into phases (Foundation, Core Logic, etc.) when there are more than a few tasks.
 
-Task status is tracked in two places — the summary table at the top and the checkbox on each task heading. Both must be kept in sync and updated as tasks are completed.
+Task status is tracked in two places — the summary table at the top and the checkbox on each task heading. Both must be kept in sync and updated as tasks are completed; where they disagree, the Summary-table Status decides. A task that will not be done is `Withdrawn` (with a `- **Withdrawn:** <reason>` line); a task its environment blocks is `Blocked (environment)` (with its one-line owner, trigger and capability record). The template's Written forms section shows each line.
 
 Task sizing rules:
 - Each task should be completable in a single implementation pass

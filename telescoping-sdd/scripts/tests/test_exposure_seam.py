@@ -60,8 +60,8 @@ EXPECTED_DELIVERY_PANEL = frozenset(
     {"telescoping-sdd:delivery-manager", "telescoping-sdd:critic", "telescoping-sdd:simplifier"}
 )
 
-EXPECTED_VERSION = "2.32.0"
-CHANGELOG_FIRST_ENTRY = "## 2.32.0 — The completion gate is fast, correct and loud"  # em-dash U+2014, NOT a hyphen-minus
+EXPECTED_VERSION = "2.33.0"
+CHANGELOG_FIRST_ENTRY = "## 2.33.0 — Validator regexes and messages agree with the templates"  # em-dash U+2014, NOT a hyphen-minus
 
 
 class SectionMissingError(AssertionError):
@@ -321,3 +321,10 @@ def test_changelog_2_29_0_entry_names_each_ac_6_3_item():
     assert impact.startswith("**Impact:** re-approve"), impact  # leads with the action
     for pin in _AC_6_3_PINS:
         assert pin in entry, pin
+
+
+def test_changelog_2_33_0_entry_names_no_specs_path():
+    text = (_REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    start = text.index("## 2.33.0 — ")
+    entry = text[start:text.index("\n## ", start + 4)]
+    assert "specs/" not in entry

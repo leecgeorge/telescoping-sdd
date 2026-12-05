@@ -41,6 +41,7 @@ if str(_SHARED_SCRIPTS) not in sys.path:
     sys.path.append(str(_SHARED_SCRIPTS))
 
 from blueprint_common import (  # noqa: E402
+    add_resolution_checks,
     APPROVAL_HASH_LINE_STRICT,
     fail_key_counts,
     fail_key_lines,
@@ -96,6 +97,9 @@ from blueprint_common import (  # noqa: E402
     restamp_or_suppress,
     restore_anchor_for_prefix,
     sweep_sdd_cruft,
+    # Unused by this module's own code since validate_resolved delegates to
+    # add_resolution_checks (Set 4 AD5); kept because
+    # test_validate_blueprint_imports_from_blueprint_common pins the name here.
     scan_unresolved_markers,
     section_has_content,
     stamped_at_pass_from_content,
@@ -116,7 +120,7 @@ from cfc_parser import (  # noqa: E402
     CFC_PARTICIPATING_VALUE_PATTERN,
     FEATURE_ID_WORD_PATTERN,
     PLAN_FEATURE_ID_PATTERN as PLAN_FEATURE_ID_LINE,
-    TASKS_CHECKBOX_CFC_PATTERN as TASKS_CHECKBOX_WITH_CFC,
+    task_line_cfc_tags,
     CFCEntry as _SharedCFCEntry,
     detect_near_miss_cfc_header,
     extract_cfc_section,
@@ -416,14 +420,15 @@ def parse_cfc_entries(section_body: str) -> list[CFCEntry]:
 # bound state (not-started / pre-Phase-1 / in-flight / shipped) and to
 # collect [CFC-N] tag bindings. See CFC.md § Bound-spec detection.
 
-# PLAN_FEATURE_ID_LINE and TASKS_CHECKBOX_WITH_CFC are imported from cfc_parser
+# PLAN_FEATURE_ID_LINE and task_line_cfc_tags are imported from cfc_parser
 # (the shared format owner) under their historical local names — the producer and
 # consumer no longer compile separate copies of these cross-skill seam grammars
 # (audit R2.3).
 # `APPROVAL_HEADER` / `APPROVAL_CHECKBOX` are retained here because
 # `_approval_section_slice` and `check_approval` (below) still use them. The
 # approval-detection HELPERS (`has_approval`, `approval_hash`,
-# `approval_hash_matches`, `all_tasks_ticked`, `is_shipped`) and the file
+# `approval_hash_matches`, `all_tasks_ticked` — now an alias of `all_tasks_closed`,
+# R17's heading-and-Status rule — `is_shipped`) and the file
 # `read_file` were RELOCATED into `blueprint_common.py` (CPD T9a / I9) so
 # `reconcile.py` can derive the same shipped verdict without importing this skill
 # validator. This validator imports back the ones it CALLS (`approval_hash_matches`,
@@ -452,8 +457,10 @@ def spec_then_line_cfc_tags(spec_content: str) -> list[int]:
 
 
 def tasks_checkbox_cfc_tags(tasks_content: str) -> list[int]:
-    """Return CFC numbers tagged on tasks.md checkbox lines."""
-    return [int(m.group(1)) for m in TASKS_CHECKBOX_WITH_CFC.finditer(tasks_content)]
+    """Return CFC numbers tagged on tasks.md task lines (Set 4 AD2, I5): task
+    headings and detail-block checkbox bullets, outside code, comments and
+    `## Panel Review`. A withdrawn task's tag is still read (orphan scan)."""
+    return task_line_cfc_tags(tasks_content)
 
 
 def parse_plan_feature_identifier(spec_content: str) -> Optional[str]:
@@ -518,7 +525,11 @@ def classify_spec(spec_dir: Path) -> SpecState:
       - not-started: spec.md missing
       - pre-Phase-1: spec.md exists, no ## Approval (or hash stale)
       - in-flight: spec.md approved, Phase 4 not yet complete
-      - shipped: all phases approved + all tasks ticked + tasks.md hash matches content
+      - shipped: all phases approved + every task closed + tasks.md hash matches content
+        (R17: a task heading is closed by its Summary-table Status `Done`,
+        `Withdrawn` or `Skipped`, or, with no row or an empty Status, by its
+        ticked heading; a file with no task heading needs every checkbox
+        bullet ticked — `blueprint_common.all_tasks_closed`)
     """
     # Feature number via the shared grammar: bound (F<n>-<slug>) and bare
     # (F<n>) forms both resolve to their int; standalone/invalid names -> None,
@@ -584,7 +595,8 @@ def classify_spec(spec_dir: Path) -> SpecState:
             tasks_content=tasks_content,
         )
 
-    # All three artifacts approved. Shipped iff every task box is ticked AND
+    # All three artifacts approved. Shipped iff every task is closed (R17:
+    # by its heading and Summary-table Status, `all_tasks_closed`) AND
     # tasks.md's approval hash matches current content (derived-coherence
     # per CFC.md Q4). The matching hash IS the ship signal — no separate
     # ceremony marker needed. Derive the verdict from the SHARED
@@ -593,7 +605,7 @@ def classify_spec(spec_dir: Path) -> SpecState:
     # drift on what "shipped" means. The contents were already read above; pass
     # them in to avoid a second disk read. (is_shipped_from_contents re-checks
     # the spec/design/tasks approval clauses — all True at this point — so the
-    # result is identical to the prior inline `all_tasks_ticked AND
+    # result is identical to an inline `all_tasks_closed AND
     # approval_hash_matches(tasks)` check, including the tasks_content-None →
     # in-flight guard.)
     state = (
@@ -1345,32 +1357,8 @@ def validate_cfc_section(content: str, result: ValidationResult) -> list[CFCEntr
 
 
 def validate_resolved(content: str, filename: str, result: ValidationResult) -> None:
-    """Check that all questions, decisions, and markers are resolved."""
-    by_kind: dict[str, list[str]] = {}
-    for hit in scan_unresolved_markers(content):
-        by_kind.setdefault(hit.kind, []).append(hit.text)
-
-    unchecked = by_kind.get("unchecked_question", [])
-    result.add(
-        f"{filename} has no unresolved open questions",
-        len(unchecked) == 0,
-        f"{len(unchecked)} unchecked question(s) found" if unchecked else "",
-    )
-
-    tbds = by_kind.get("tbd", [])
-    result.add(
-        f"{filename} has no [TBD] decisions",
-        len(tbds) == 0,
-        f"{len(tbds)} [TBD] marker(s) found" if tbds else "",
-    )
-
-    markers = by_kind.get("unresolved_general", [])
-    result.add(
-        f"{filename} has no unresolved markers (TODO/FIXME/???)",
-        len(markers) == 0,
-        f"Found: {', '.join(markers)}" if markers else "",
-        warn_only=True,
-    )
+    """Check that all questions, decisions, and markers are resolved (C3, I10)."""
+    add_resolution_checks(content, filename, result)
 
 
 # ---------------------------------------------------------------------------

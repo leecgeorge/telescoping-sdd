@@ -53,14 +53,20 @@ if str(_SHARED_SCRIPTS) not in sys.path:
     sys.path.append(str(_SHARED_SCRIPTS))
 
 from blueprint_common import (  # noqa: E402
+    add_resolution_checks,
+    approval_hash,
+    BLOCKED_TASK_STATUS,
+    has_approval,
+    parse_summary_table,
+    read_dependency_ids,
+    read_requirement_ids,
+    StatusReading,
+    WITHDRAWN_TASK_STATUSES,
     APPROVAL_HASH_LINE_STRICT,
     fail_key_counts,
     fail_key_lines,
     HASH_BASIS_MIGRATION_MSG,
     REAPPROVAL_REMINDER,
-    TBD_PATTERN,
-    UNCHECKED_QUESTION_PATTERN,
-    UNRESOLVED_MARKERS,
     MarkerCorruptError,
     Severity,
     ValidationResult,
@@ -112,11 +118,15 @@ from blueprint_common import (  # noqa: E402
     _upsert_basis_line,
 )
 from cfc_parser import (  # noqa: E402
+    iter_task_headings,
+    mask_code,
     CFC_HEADER_PATTERN as CFC_HEADER_RE,
     CFC_TAG_PATTERN as CFC_TAG_RE,
+    CODE_SPAN_PATTERN,
+    FENCE_OPEN_PATTERN,
     FEATURE_ID_WORD_PATTERN as FEATURE_ID_WORD_RE,
     PLAN_FEATURE_ID_PATTERN as PLAN_FEATURE_ID_LINE_RE,
-    TASKS_CHECKBOX_CFC_PATTERN as TASKS_CHECKBOX_WITH_CFC_RE,
+    find_cfc_tag_occurrences,
     extract_cfc_section,
     extract_cfc_tags,
     feature_breakdown_numbers,
@@ -189,7 +199,14 @@ LANGUAGE_PROFILES: dict[str, dict] = {
         # authoring convention writes `` `test_foo` `` (no parens), which the
         # parens-required form false-missed. R3 (now a FAIL) and R5 both reuse
         # this pattern, so it is broadened once here in the profile.
-        "test_name_pattern": re.compile(r"`test_\w+(?:\(\))?`"),
+        # Set 4 AD13: a backticked pytest node-id token,
+        # `[<path>.py::](<Class>::)*test_<word>[<[…]>][()]`. Every repeat is
+        # bounded and each attempt starts at a backtick, so a line is linear
+        # (design [DEF-02]); a parameter id holding `]` does not match.
+        "test_name_pattern": re.compile(
+            r"`(?:[\w./-]{1,255}?\.py::)?(?:[A-Za-z_]\w{0,254}::){0,8}"
+            r"test_\w{1,255}(?:\[[^\]`\n]{0,255}\])?(?:\(\))?`"
+        ),
         "test_framework": "pytest",
         "test_command": "pytest tests/ -v",
         "source_layout": "src/",
@@ -274,10 +291,9 @@ DESIGN_REQUIRED_SECTIONS = [
     "Panel Review",
 ]
 
-# Regex to match task entries like "### T1:", "### - [ ] T1:", or "### - [x] T1:".
-# Accept [ xX] so a task ticked with an uppercase [X] is still counted (audit
-# R2.4) — consistent with blueprint_common._TASK_CHECKBOX_LINE / APPROVAL_CHECKBOX.
-TASK_ENTRY_PATTERN = re.compile(r"^###\s+(?:- \[[ xX]\] )?T\d+:", re.MULTILINE)
+# Task headings come from the shared, fence- and comment-aware reader
+# `cfc_parser.iter_task_headings` (Set 4 AD3); the fence-blind
+# `TASK_ENTRY_PATTERN` that lived here was removed, not aliased.
 
 # SDD-tier policy for the shared downstream-identifier guard (T<n>; minted in
 # 03_tasks.md). v1: heading form blocks --approve, bare token is a non-blocking WARN.
@@ -298,14 +314,18 @@ GWT_PATTERN = re.compile(
     r"GIVEN\s+.+\n\s*(?:[-*]\s+)?WHEN\s+.+\n\s*(?:[-*]\s+)?THEN\s+.+", re.MULTILINE
 )
 
-# UNCHECKED_QUESTION_PATTERN, TBD_PATTERN, and UNRESOLVED_MARKERS are imported
-# from blueprint_common (audit R2.1) — they were byte-identical local copies.
-
 # Regex to extract requirement IDs (R1, R2, etc.)
 REQUIREMENT_ID_PATTERN = re.compile(r"^###\s+R(\d+):", re.MULTILINE)
 
-# Regex to extract requirement references from task Requirement lines (supports comma-separated like "R1, R3")
-TASK_REQUIREMENT_REF_PATTERN = re.compile(r"\*\*Requirement:\*\*\s*((?:R\d+(?:,\s*)?)+)")
+# A task's `**Requirement:**` field value: the rest of its line. Read with
+# `blueprint_common.read_requirement_ids` (Set 4 AD10), which replaced the
+# R-only `TASK_REQUIREMENT_REF_PATTERN` that stopped at the first `(`.
+TASK_REQUIREMENT_FIELD_PATTERN = re.compile(r"\*\*Requirement:\*\*[ \t]*([^\n]*)")
+_OWNER_DIRECTED_OPEN = re.compile(r"owner-directed\b")
+_REQUIREMENT_FORMS = (
+    "**Requirement:** must open with an R-list (R1, R3) or be owner-directed "
+    "(<reference>), for example **Requirement:** owner-directed (owner decision 2026-11-20)"
+)
 
 # Panel-review parsing (regexes + validate_panel_review) lives in
 # blueprint_common so both validators behave identically — including the R10
@@ -348,13 +368,20 @@ _TESTS_SECTION_PATTERN = re.compile(
     r"^[ \t]*-[ \t]*\*\*Tests:\*\*[ \t]*\n?(.*?)(?=\n\s*-\s*\*\*[A-Z]|\Z)",
     re.DOTALL | re.MULTILINE,
 )
-# A backtick-quoted path with an extension, e.g. `` `src/x.py` ``.
-_BACKTICK_PATH_PATTERN = re.compile(r"`([^`]+\.[a-zA-Z0-9]+)`")
 # Leading verb of a Files sub-bullet. AD2: only Create/Modify count toward
 # code-touching; Read/Delete do not.
 _FILES_VERB_PATTERN = re.compile(
     r"^\s*-\s*(Create|Modify|Read|Delete)\s*:", re.IGNORECASE
 )
+# Set 4 AD12: a Create:/Modify: bullet's path list, read left to right by two
+# anchored matches from the position after `<Verb>:`. An item is one backticked
+# path, optionally followed by one parenthetical (whose paths are never
+# returned); items are separated by `,` (optionally followed by `and`) or by
+# `and`, each directly followed by a backtick. The list ends at the first
+# position where the expected match fails: a dash, `:`, `;`, `and` + prose, or
+# any other text. Each call starts where the last ended, so a line is linear.
+_FILES_ITEM_PATTERN = re.compile(r"[ \t]*`([^`\n]{1,1024})`(?:[ \t]*\([^()\n]{0,1024}\))?")
+_FILES_SEPARATOR_PATTERN = re.compile(r"[ \t]*(?:,[ \t]*(?:and[ \t]+)?|and[ \t]+)(?=`)")
 # R4 override sentinel: `**Tests:** none — <reason>`. The `[ \t]*` (NOT `\s*`)
 # before/around `none`, and the `(?:\n|$)` terminator, keep the match on the
 # Tests field's FIRST line so it cannot span into an adjacent sub-bullet (AD1) —
@@ -363,6 +390,9 @@ _R4_OVERRIDE_PATTERN = re.compile(
     r"^[ \t]*-[ \t]*\*\*Tests:\*\*[ \t]*none[ \t]*[-–—][ \t]*(.*?)(?:\n|$)",
     re.IGNORECASE | re.MULTILINE,
 )
+# R18 / AD14: WARN when an override line is followed by test names.
+OVERRIDE_MIXED_CHECK = "tasks.md **Tests:** override is not mixed with test names"
+
 # A sibling task identifier (AD10 cross-reference), e.g. `T6`.
 _TASK_ID_TOKEN_PATTERN = re.compile(r"\bT\d+\b")
 
@@ -373,32 +403,93 @@ def _extract_tests_field(task_body: str) -> str:
     return m.group(1) if m else ""
 
 
+def _test_name_from_token(token: str) -> str:
+    """I12. AD13's reduction, in order: trailing `()` removed, trailing `[…]`
+    suffix stripped, then the last `::` segment. Backticks are removed first.
+    Pure."""
+    tok = token.strip("`")
+    if tok.endswith("()"):
+        tok = tok[:-2]
+    tok = tok.split("[", 1)[0]  # a path, class or name never holds `[`
+    return tok.rsplit("::", 1)[-1]
+
+
+def _token_spelling(token: str) -> str:
+    """The spelling AD13 compares: backticks and a trailing `()` removed."""
+    tok = token.strip("`")
+    return tok[:-2] if tok.endswith("()") else tok
+
+
 def _extract_test_names(task_body: str, pattern) -> list:
-    """Extract test identifiers from the task's `**Tests:**` FIELD (not the whole
-    body — Contracts: field-scoped). Strips backticks and an optional trailing
-    `()`. A `none — <reason>` override field yields [] (no by-name token)."""
+    """I11. Reduced test names (`_test_name_from_token`) from the task's
+    `**Tests:**` FIELD (not the whole body — Contracts: field-scoped), in field
+    order. A token is dropped when an earlier kept token reduced to the same
+    name under a different spelling, so two spellings of one test give one
+    lookup; a literally repeated spelling is kept each time (design
+    [SEAL-17]: Set 5's one O6 line per occurrence is unchanged).
+
+    A field whose bullet line is the `**Tests:** none — <reason>` override
+    declares no tests, whatever its reason or later lines quote (R18, AD14)."""
+    if _r4_override_reason(task_body) is not None:
+        return []
     field = _extract_tests_field(task_body)
-    names = []
+    names: list = []
+    first_spelling: dict = {}
     for m in pattern.finditer(field):
-        tok = m.group(0).strip("`")
-        if tok.endswith("()"):
-            tok = tok[:-2]
-        names.append(tok)
+        name = _test_name_from_token(m.group(0))
+        spelling = _token_spelling(m.group(0))
+        if first_spelling.setdefault(name, spelling) != spelling:
+            continue
+        names.append(name)
     return names
 
 
+def _override_mixed_names(task_body: str, pattern) -> list:
+    """I11. Distinct reduced names on the `**Tests:**` field's lines after an
+    override line (AD14), in field order; [] when the field is not an override.
+    Names quoted only in the override's reason are not read."""
+    if _r4_override_reason(task_body) is None:
+        return []
+    rest = _extract_tests_field(task_body).partition("\n")[2]
+    out: list = []
+    for m in pattern.finditer(rest):
+        name = _test_name_from_token(m.group(0))
+        if name not in out:
+            out.append(name)
+    return out
+
+
+def _files_bullet_paths(line: str) -> list:
+    """I11. AD12's path list of one `Create:`/`Modify:` Files bullet line;
+    [] for any other line (a `Read:` or `Delete:` bullet included). Pure."""
+    vm = _FILES_VERB_PATTERN.match(line)
+    if not vm or vm.group(1).lower() not in ("create", "modify"):
+        return []
+    paths: list = []
+    pos = vm.end()
+    while True:
+        item = _FILES_ITEM_PATTERN.match(line, pos)
+        if not item:
+            break
+        paths.append(item.group(1))
+        sep = _FILES_SEPARATOR_PATTERN.match(line, item.end())
+        if not sep:
+            break
+        pos = sep.end()
+    return paths
+
+
 def _is_code_touching(task_body: str) -> bool:
-    """True iff a Create:/Modify: sub-bullet of `**Files:**` references a
-    `.py`/`.java` path. Read: (read-for-context) paths are ignored (AD2)."""
+    """True iff a Create:/Modify: sub-bullet of `**Files:**` lists a
+    `.py`/`.java` path in its own path list (AD12): a backticked path in the
+    bullet's trailing prose or inside a parenthetical does not count, and
+    Read: (read-for-context) paths are ignored (AD2)."""
     m = _FILES_SECTION_PATTERN.search(task_body)
     if not m:
         return False
     for line in m.group(1).splitlines():
-        vm = _FILES_VERB_PATTERN.match(line)
-        if not vm or vm.group(1).lower() not in ("create", "modify"):
-            continue
-        for pm in _BACKTICK_PATH_PATTERN.finditer(line):
-            if os.path.splitext(pm.group(1))[1].lower() in _CODE_EXTENSIONS:
+        for path in _files_bullet_paths(line):
+            if os.path.splitext(path)[1].lower() in _CODE_EXTENSIONS:
                 return True
     return False
 
@@ -416,7 +507,7 @@ def _r4_override_reason(task_body: str):
     return m.group(1).strip()
 
 
-def _audit_test_requirements(task_bodies: list, pattern) -> tuple:
+def _audit_test_requirements(task_bodies: list, pattern, *, skip: frozenset = frozenset()) -> tuple:
     """Classify code-touching tasks by `**Tests:**`-field compliance (AD10).
 
     Returns (failing_no_test, failing_bad_override, overrides, crossrefs) — each
@@ -425,6 +516,9 @@ def _audit_test_requirements(task_bodies: list, pattern) -> tuple:
     not its own ID and resolves to a task that is itself code-touching AND names
     a real test — so R5 genuinely existence-checks the referent), OR a valid R4
     override. Non-code tasks are never required to name a test.
+
+    Tasks in `skip` (withdrawn, AD16) are not classified but stay
+    cross-reference referents: pass 1 still reads every task.
     """
     # Pass 1: by-name + code-touching set (the only valid cross-ref referents).
     by_name_code: set = set()
@@ -444,7 +538,7 @@ def _audit_test_requirements(task_bodies: list, pattern) -> tuple:
     # Pass 2: classify each code-touching task.
     for tid, body in task_bodies:
         code, has_name, _ = info[tid]
-        if not code:
+        if not code or tid in skip:
             continue
         if has_name:
             continue  # a real test name satisfies the gate (R4 AC#3: name wins)
@@ -467,26 +561,411 @@ def _audit_test_requirements(task_bodies: list, pattern) -> tuple:
 
 
 def _collect_task_bodies(content: str) -> list:
-    """Split tasks.md into (task_id, body) pairs.
+    """Split tasks.md into (task_id, body) pairs, one per task heading.
 
-    Each task body spans its `### T<n>:` heading to the next task heading or the
-    next `## ` section, whichever comes first. Shared by validate_tasks() (R3/R4)
-    and validate_completion_gate() (R5) so the two gates parse identically.
+    Task headings are `cfc_parser.iter_task_headings` (Set 4 AD3): a
+    `### T<n>:`-shaped line inside a fenced block or an HTML comment is not a
+    task. Each body spans its heading to the next task heading or the next
+    `## ` section, whichever comes first; that `## ` boundary is read on the
+    same mask, so a `## ` line inside a fence ends nothing. Shared by
+    validate_tasks() (R3/R4) and validate_completion_gate() (R5) so the two
+    gates parse identically.
     """
-    task_matches = list(TASK_ENTRY_PATTERN.finditer(content))
-    section_break = re.compile(r"^## ", re.MULTILINE)
+    headings = iter_task_headings(content)
+    if not headings:
+        return []
+    lines = content.split("\n")
+    starts = [0]
+    for line in lines[:-1]:
+        starts.append(starts[-1] + len(line) + 1)
+    masked = mask_code(content, html_comments=True, mask_unclosed=False).split("\n")
+    heading_lines = [hd.lineno - 1 for hd in headings]
     bodies: list = []
-    for i, m in enumerate(task_matches):
-        id_match = re.search(r"T\d+", content[m.start() : m.end()])
-        task_id = id_match.group(0) if id_match else f"task#{i + 1}"
-        body_end = (
-            task_matches[i + 1].start() if i + 1 < len(task_matches) else len(content)
-        )
-        sec = section_break.search(content, m.end(), body_end)
-        if sec:
-            body_end = sec.start()
-        bodies.append((task_id, content[m.start() : body_end]))
+    for k, (hd, first) in enumerate(zip(headings, heading_lines)):
+        stop = heading_lines[k + 1] if k + 1 < len(heading_lines) else len(lines)
+        for j in range(first + 1, stop):
+            if masked[j].startswith("## "):
+                stop = j
+                break
+        end = starts[stop] if stop < len(lines) else len(content)
+        bodies.append((hd.task_id, content[starts[first]:end]))
     return bodies
+
+
+@dataclass(frozen=True)
+class BlockedRecord:
+    """DM10. A blocked task's `**Blocked (environment):**` record (AD15)."""
+
+    owner: Optional[str]
+    trigger: Optional[str]
+    capability: Optional[str]
+    problems: tuple = ()
+
+
+@dataclass(frozen=True)
+class TaskRecord:
+    """DM10. One task heading's detail block joined to its Summary row."""
+
+    task_id: str
+    body: str
+    checked: Optional[bool]
+    status: Optional[StatusReading]
+    withdrawn_reason: Optional[str] = None
+    blocked: Optional[BlockedRecord] = None
+    state: str = "other"  # "withdrawn" | "blocked" | "other", from status.canonical only
+
+
+def _task_state(status: Optional[StatusReading]) -> str:
+    canonical = status.canonical if status is not None else None
+    if canonical in WITHDRAWN_TASK_STATUSES:
+        return "withdrawn"
+    if canonical == BLOCKED_TASK_STATUS:
+        return "blocked"
+    return "other"
+
+
+def _task_records(content: str) -> list:
+    """I13. One record per task heading (C1), in heading order, the first
+    heading of a repeated id winning, joined to its Summary row (C2). A
+    heading with no row gets `status=None` and state `other`; a row with no
+    heading makes no record. Pure."""
+    table = parse_summary_table(content)
+    rows = table.rows if table is not None else {}
+    checked = {}
+    for hd in iter_task_headings(content):
+        checked.setdefault(hd.task_id, hd.checked)
+    records: list = []
+    seen: set = set()
+    for tid, body in _collect_task_bodies(content):
+        if tid in seen:
+            continue
+        seen.add(tid)
+        row = rows.get(tid)
+        status = row.status if row is not None else None
+        records.append(_build_task_record(tid, body, checked.get(tid), status))
+    return records
+
+
+def _build_task_record(tid: str, body: str, checked: Optional[bool],
+                       status: Optional[StatusReading]) -> "TaskRecord":
+    m = _WITHDRAWN_LINE.search(body)
+    reason = m.group(1).strip() if m else ""
+    return TaskRecord(task_id=tid, body=body, checked=checked, status=status,
+                      withdrawn_reason=reason or None,
+                      blocked=_parse_blocked_record(body),
+                      state=_task_state(status))
+
+
+_WITHDRAWN_LINE = re.compile(r"^[ \t]*-[ \t]*\*\*Withdrawn:\*\*[ \t]*([^\n]*)$", re.MULTILINE)
+_BLOCKED_RECORD_LINE = re.compile(
+    r"^([ \t]*)-[ \t]*\*\*Blocked \(environment\):\*\*[ \t]*([^\n]*)$", re.MULTILINE)
+_BLOCKED_LABELS = {"owner": "owner", "re-evaluate when": "trigger", "capability tested": "capability"}
+_BLOCKED_ITEMS = ("owner", "re-evaluate when", "capability tested")
+WITHDRAWN_EXAMPLE = "- **Withdrawn:** superseded by T7 after the design change"
+BLOCKED_EXAMPLE = (
+    "- **Blocked (environment):** owner: platform team; re-evaluate when: the GPU "
+    "runner is provisioned; capability tested: CUDA kernel build"
+)
+_ACCEPTED_STATUSES = "Done, Withdrawn, Blocked (environment), Not Started or In Progress"
+
+
+def _parse_blocked_record(body: str) -> Optional[BlockedRecord]:
+    """AD15. The `**Blocked (environment):**` record: the rest of its bullet
+    line plus each following line indented more than the bullet, joined with
+    one space; split into parts on `;` (empty parts ignored), each part split
+    on its first `:` into a case-insensitive label and a non-empty value.
+    None when the task has no such line."""
+    m = _BLOCKED_RECORD_LINE.search(body)
+    if m is None:
+        return None
+    indent = len(m.group(1).expandtabs())
+    pieces = [m.group(2).strip()]
+    for line in body[m.end():].split("\n")[1:]:
+        if not line.strip() or len(line[: len(line) - len(line.lstrip(" \t"))].expandtabs()) <= indent:
+            break
+        pieces.append(line.strip())
+    values: dict = {}
+    problems: list = []
+    for part in " ".join(pieces).split(";"):
+        part = part.strip()
+        if not part:
+            continue
+        label, sep, value = part.partition(":")
+        key = _BLOCKED_LABELS.get(label.strip().casefold())
+        if not sep or key is None or key in values:
+            problems.append(part)
+            continue
+        values[key] = value.strip() or None
+    return BlockedRecord(owner=values.get("owner"), trigger=values.get("trigger"),
+                         capability=values.get("capability"), problems=tuple(problems))
+
+
+def _status_state_word(canonical: str) -> str:
+    if canonical == "Done":
+        return "closed"
+    if canonical in WITHDRAWN_TASK_STATUSES:
+        return "withdrawn"
+    if canonical == BLOCKED_TASK_STATUS:
+        return "blocked"
+    return "open"
+
+
+def _check_task_states(records: list, result: ValidationResult) -> None:
+    """I14 (AD15, AD16). At most one status WARN per task, by priority:
+    unrecognised Status, then Skipped, then a heading-checkbox disagreement
+    (none for a heading with no checkbox, no row or an empty Status). Then
+    the withdrawn PASS, the withdrawn-reason FAIL and the blocked-record
+    check, one per blocked task. Adds results only."""
+    for r in records:
+        st = r.status
+        if st is None or st.empty:
+            continue
+        if st.canonical is None:
+            result.add(
+                "tasks.md task Status is recognised", False,
+                f"{r.task_id}: Status {_shown(st.raw.strip())} is not recognised, so the task "
+                f"counts as open; use {_ACCEPTED_STATUSES}",
+                warn_only=True)
+            continue
+        if st.canonical == "Skipped":
+            result.add(
+                "tasks.md Skipped status is replaced by Withdrawn", False,
+                f"{r.task_id}: Status Skipped is read as withdrawn; Withdrawn replaces Skipped "
+                "(write Withdrawn and a - **Withdrawn:** <reason> line)",
+                warn_only=True)
+            continue
+        if r.checked is None:
+            continue
+        state = _status_state_word(st.canonical)
+        want_ticked = state in ("closed", "withdrawn")
+        if r.checked != want_ticked:
+            result.add(
+                "tasks.md task heading checkbox agrees with its Status", False,
+                f"{r.task_id}: its heading checkbox disagrees with its Status; Status "
+                f"{st.canonical} treats this task as {state}, but its heading is "
+                f"{'ticked' if r.checked else 'unticked'}; the Status decides. "
+                f"{'Tick' if want_ticked else 'Untick'} the heading, or change the Status "
+                "if it is wrong",
+                warn_only=True)
+
+    listed: list = []
+    for r in records:
+        if r.state != "withdrawn":
+            continue
+        if r.status.canonical == "Withdrawn" and r.withdrawn_reason is None:
+            result.add(
+                "tasks.md withdrawn task records a reason", False,
+                f"{r.task_id}: a withdrawn task needs a reason, written as one line in its "
+                f"detail block, for example: {WITHDRAWN_EXAMPLE}")
+            continue
+        listed.append(f"{r.task_id} ({_shown(r.withdrawn_reason)})" if r.withdrawn_reason
+                      else r.task_id)
+    if listed:
+        result.add("tasks.md withdrawn tasks", True, ", ".join(listed))
+
+    for r in records:
+        if r.state != "blocked":
+            continue
+        rec = r.blocked or BlockedRecord(None, None, None, ())
+        missing = [item for item, val in zip(_BLOCKED_ITEMS, (rec.owner, rec.trigger, rec.capability))
+                   if not val]
+        if not missing and not rec.problems:
+            result.add("tasks.md blocked task records owner, trigger and capability", True, "")
+            continue
+        detail = (f"{r.task_id}: a blocked task records its owner, re-evaluation trigger "
+                  "and capability tested")
+        if missing:
+            detail += f"; missing: {', '.join(missing)}"
+        if rec.problems:
+            detail += f"; not recognised: {', '.join(_shown(p) for p in rec.problems)}"
+        detail += f"; write it as one line, for example: {BLOCKED_EXAMPLE}"
+        result.add("tasks.md blocked task records owner, trigger and capability", False, detail)
+
+
+AC_MARKER_CHECK = "tasks.md every task has **Acceptance Criteria**"
+APPROVED_FIX_LATER_NOTE = (
+    "This tasks.md is approved: fixing this re-opens approval, so the fix is due "
+    "at the file's next amendment and needs no action now."
+)
+
+
+def _near_miss_marker(field: str, body: str) -> Optional[str]:
+    """AD9. The first `**<Field>…**` on one line of `body` whose text between
+    the field name and the closing `**` is not exactly `:` (for example
+    `**Files (new):**` or `**Acceptance Criteria**`), else None."""
+    for m in re.finditer(r"\*\*" + re.escape(field) + r"([^\n]*?)\*\*", body):
+        if m.group(1) != ":":
+            return m.group(0)
+    return None
+
+
+def _literal_marker_detail(field: str, missing: list, task_bodies: list) -> str:
+    """AD9's FAIL detail: the tasks (each with its near-miss marker quoted)
+    and the literal-marker rule."""
+    bodies = dict(task_bodies)
+    shown = []
+    for tid in missing:
+        near = _near_miss_marker(field, bodies.get(tid, ""))
+        shown.append(f"{tid} (writes {near})" if near else tid)
+    marker = f"**{field}:**"
+    return (f"Missing in: {', '.join(shown)} — {marker} must appear exactly as written, "
+            f"with any qualifier after the closing ** (for example {marker} (new))")
+
+
+def _requirement_value_problem(value: str) -> Optional[str]:
+    """AD10's validity rule for a `**Requirement:**` value: None when valid
+    (it opens with `R<n>`, or is `owner-directed (<non-empty reference>)`
+    followed by nothing holding an `R<n>` identifier); else the FAIL detail's
+    tail: "" for a bad value, or the needs-a-reference clause."""
+    v = value.strip()
+    if re.match(r"R\d", v):
+        return None
+    if not _OWNER_DIRECTED_OPEN.match(v):
+        return ""
+    reading = read_requirement_ids(v)
+    if not reading.owner_directed:
+        return "; the owner-directed form needs a reference"
+    k = v.index("(")
+    depth = 0
+    end = len(v)
+    for i in range(k, len(v)):
+        if v[i] == "(":
+            depth += 1
+        elif v[i] == ")":
+            depth -= 1
+            if depth == 0:
+                end = i + 1
+                break
+    return "" if re.search(r"\bR\d", v[end:]) else None
+
+
+def _requirement_ids_in(texts) -> set:
+    """Union of the R-numbers `read_requirement_ids` reads from every
+    `**Requirement:**` field value in `texts` (AD11)."""
+    ids: set = set()
+    for text in texts:
+        for m in TASK_REQUIREMENT_FIELD_PATTERN.finditer(text):
+            ids.update(r[1:] for r in read_requirement_ids(m.group(1)).ids)
+    return ids
+
+
+def _check_requirement_field(task_bodies: list, result: ValidationResult) -> None:
+    """`tasks.md every task has **Requirement:**`: a task missing the literal
+    marker gets AD9's literal-marker detail; a task whose value breaks AD10's
+    rule gets the two-forms detail (R4, R5)."""
+    missing: list = []
+    bad: list = []
+    for tid, body in task_bodies:
+        m = TASK_REQUIREMENT_FIELD_PATTERN.search(body)
+        if m is None:
+            missing.append(tid)
+            continue
+        problem = _requirement_value_problem(m.group(1))
+        if problem is not None:
+            bad.append(f"{tid}: {_REQUIREMENT_FORMS}{problem}")
+    parts = []
+    if missing:
+        parts.append(_literal_marker_detail("Requirement", missing, task_bodies))
+    parts.extend(bad)
+    result.add("tasks.md every task has **Requirement:**", not parts, "; ".join(parts))
+
+
+_DEPENDENCIES_FIELD = re.compile(r"^[ \t]*-[ \t]*\*\*Dependencies:\*\*[ \t]*([^\n]*)$", re.MULTILINE)
+_BARE_DEPENDENCIES = re.compile(r"(?:none|T\d{1,9}(?:[ \t]*,[ \t]*T\d{1,9})*)", re.IGNORECASE)
+_DEFERRED_HEADING = re.compile(r"^[ \t]{0,3}###[ \t]+Deferred dispositions[ \t]*$", re.MULTILINE)
+DEFERRED_DISPOSITIONS_DETAIL = (
+    "tasks.md must not contain a '### Deferred dispositions' sub-section — tasks.md is the "
+    "terminal artifact, so a concern is Addressed, Sealed, Accepted as risk or sent to the user, "
+    "never deferred. Remove the section to proceed."
+)
+
+
+def _field_value(pattern, body: str) -> Optional[str]:
+    """The rest of a field's bullet line, backticks removed; None if absent."""
+    m = pattern.search(body)
+    return m.group(1).replace("`", "").strip() if m else None
+
+
+def _add_fix_later(result: ValidationResult, name: str, detail: str, approved: bool) -> None:
+    """FAIL on an unapproved tasks.md; WARN plus APPROVED_FIX_LATER_NOTE on an
+    approved one (AD9)."""
+    if approved:
+        result.add(name, False, f"{detail} {APPROVED_FIX_LATER_NOTE}", warn_only=True)
+    else:
+        result.add(name, False, detail)
+
+
+def _check_dependencies_format(records: list, approved: bool, result: ValidationResult) -> None:
+    """I14, R13. A `**Dependencies:**` value is `None` or task identifiers
+    separated by commas, and nothing else. A field a task omits is not read."""
+    name = "tasks.md every task's **Dependencies:** is a bare list"
+    found = False
+    for r in records:
+        value = _field_value(_DEPENDENCIES_FIELD, r.body)
+        if value is None or _BARE_DEPENDENCIES.fullmatch(value):
+            continue
+        found = True
+        _add_fix_later(result, name,
+                       f"{r.task_id}: **Dependencies:** {_shown(value)} — use None or task "
+                       "identifiers separated by commas (for example T1, T2); put qualifiers "
+                       "in **Description:**", approved)
+    if records and not found:
+        result.add(name, True, "")
+
+
+def _check_summary_agreement(content: str, records: list, approved: bool,
+                             result: ValidationResult) -> None:
+    """I14, R14. Each Summary row has a task heading and each heading a row;
+    a row's Requirement and Dependencies cells read the same identifiers as
+    the task's fields (`read_requirement_ids` / `read_dependency_ids`; a
+    Requirement compares `(ids, owner_directed)`, a Dependencies range is not
+    compared). Runs only when `parse_summary_table` reads a table."""
+    table = parse_summary_table(content)
+    if table is None:
+        return
+    name = "tasks.md summary table agrees with task detail blocks"
+    findings: list = []
+    by_id = {r.task_id: r for r in records}
+    for tid in table.rows:
+        if tid not in by_id:
+            findings.append(f"{tid}: present in the summary table only")
+    for r in records:
+        row = table.rows.get(r.task_id)
+        if row is None:
+            findings.append(f"{r.task_id}: present in the detail blocks only")
+            continue
+        field = _field_value(TASK_REQUIREMENT_FIELD_PATTERN, r.body)
+        if row.requirement is not None and field is not None:
+            a, b = read_requirement_ids(row.requirement), read_requirement_ids(field)
+            if (a.ids, a.owner_directed) != (b.ids, b.owner_directed):
+                findings.append(f"{r.task_id}: Requirement differs — summary table "
+                                f"{_shown(row.requirement.strip())}, detail block {_shown(field)}")
+        field = _field_value(_DEPENDENCIES_FIELD, r.body)
+        if row.dependencies is not None and field is not None:
+            a, b = read_dependency_ids(row.dependencies), read_dependency_ids(field)
+            if not (a.has_range or b.has_range) and a.ids != b.ids:
+                findings.append(f"{r.task_id}: Dependencies differs — summary table "
+                                f"{_shown(row.dependencies.strip())}, detail block {_shown(field)}")
+    for detail in findings:
+        _add_fix_later(result, name, detail, approved)
+    if not findings:
+        result.add(name, True, "")
+
+
+def _check_no_deferred_dispositions(content: str, result: ValidationResult) -> None:
+    """I14, R15. A terminal tasks.md has no `### Deferred dispositions`
+    heading, found outside fences and HTML comments, fail-safe (C1)."""
+    masked = mask_code(content, spans=False, html_comments=True, mask_unclosed=False)
+    if _DEFERRED_HEADING.search(masked):
+        result.add("tasks.md does not contain '### Deferred dispositions'", False,
+                   DEFERRED_DISPOSITIONS_DETAIL)
+
+
+def _tasks_md_approved(content: str) -> bool:
+    """I16. The `## Approval` box is ticked and a hash is stamped (not
+    `pending`), whether or not the hash still matches: a heading ticked after
+    the stamp leaves the file approved. Pure."""
+    return has_approval(content) and approval_hash(content) is not None
 
 
 # ---------------------------------------------------------------------------
@@ -850,6 +1329,34 @@ class ExistenceSearch:
                 return True
         return False
 
+    def possible_renames(self, name: str, limit: Optional[int] = None) -> tuple:
+        """I18 (AD18). Up to `limit` (definition name, relative POSIX path)
+        pairs whose definition name begins with `name` and is longer — a python
+        `def <name>…` or a java `void <name>…(` (a JUnit method's return type,
+        so a call site is never named) — sorted by relative path then line;
+        plus the count not listed. Reads only the texts exists() cached.
+        Precondition as exists()."""
+        if self.candidates is None:
+            raise RuntimeError("ExistenceSearch.possible_renames() called before prepare()")
+        limit = _RENAME_HINT_LIMIT if limit is None else limit
+        if self.language == "java":
+            pat = re.compile(rf"\bvoid\s+({re.escape(name)}\w+)\s*\(")
+        else:
+            pat = re.compile(rf"def\s+({re.escape(name)}\w+)")
+        found: list = []
+        for path in self.candidates:
+            text = self._texts.get(path)
+            if text is None:
+                continue
+            try:
+                rel = Path(path).relative_to(self.root).as_posix()
+            except ValueError:
+                rel = Path(path).as_posix()
+            for m in pat.finditer(text):
+                found.append((rel, text.count("\n", 0, m.start()), m.group(1)))
+        found.sort()
+        return [(d, rel) for rel, _line, d in found[:limit]], max(0, len(found) - limit)
+
 
 # ---------------------------------------------------------------------------
 # Language detection
@@ -929,36 +1436,14 @@ def get_profile(language: str) -> dict:
 # ---------------------------------------------------------------------------
 #
 # read_file and has_section are imported from blueprint_common (audit R2.1) —
-# they were byte-identical local copies. validate_resolved stays local: it
-# diverges from the blueprint validator's (which uses scan_unresolved_markers).
+# they were byte-identical local copies. validate_resolved delegates to the
+# shared blueprint_common.add_resolution_checks (Set 4 AD5), as the blueprint
+# validator's does, so both tiers report the same markers and questions.
 
 
 def validate_resolved(content: str, filename: str, result: ValidationResult) -> None:
-    """Check that all questions, decisions, and markers are resolved."""
-    # Unchecked open questions
-    unchecked = UNCHECKED_QUESTION_PATTERN.findall(content)
-    result.add(
-        f"{filename} has no unresolved open questions",
-        len(unchecked) == 0,
-        f"{len(unchecked)} unchecked question(s) found" if unchecked else "",
-    )
-
-    # TBD decisions
-    tbds = TBD_PATTERN.findall(content)
-    result.add(
-        f"{filename} has no [TBD] decisions",
-        len(tbds) == 0,
-        f"{len(tbds)} [TBD] marker(s) found" if tbds else "",
-    )
-
-    # General unresolved markers (TODO, FIXME, XXX, HACK, ???)
-    markers = UNRESOLVED_MARKERS.findall(content)
-    result.add(
-        f"{filename} has no unresolved markers (TODO/FIXME/???)",
-        len(markers) == 0,
-        f"Found: {', '.join(markers)}" if markers else "",
-        warn_only=True,
-    )
+    """Check that all questions, decisions, and markers are resolved (C3, I10)."""
+    add_resolution_checks(content, filename, result)
 
 
 # validate_panel_review is imported from blueprint_common (see import block).
@@ -1450,8 +1935,9 @@ def check_dir_identifier(
 
 AC_DEFINITION_RE = re.compile(r"^[-*+] \*\*AC-(\d+)\.(\d+)\*\*(?=\s|$)", re.MULTILINE)
 AC_CITATION_RE = re.compile(r"(?<![\w.-])AC-(\d+)\.(\d+)(?![\w]|\.\d)")
-_FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
-_CODE_SPAN_RE = re.compile(r"(?<!`)(`+)(?!`)(.*?)(?<!`)\1(?!`)")
+# Aliases of the shared grammar in cfc_parser.py (Set 4 AD1): moved there verbatim.
+_FENCE_OPEN_RE = FENCE_OPEN_PATTERN
+_CODE_SPAN_RE = CODE_SPAN_PATTERN
 _AC_DEF_TOKEN_RE = re.compile(r"^[-*+] \*\*AC-\d+\.\d+\*\*")
 _AC_ROUTE = (
     "Route out: define the label in spec.md, fix the citation, or quote it in a "
@@ -1674,8 +2160,8 @@ def validate_tasks(
     )
     check_ac_labels(spec_dir, "tasks.md", content, result)
 
-    # Count task entries
-    task_matches = list(TASK_ENTRY_PATTERN.finditer(content))
+    # Count task entries (fence- and comment-aware, Set 4 AD3)
+    task_matches = iter_task_headings(content)
     result.add(
         "tasks.md has task entries (### T1:, T2:, ...)",
         len(task_matches) > 0,
@@ -1696,14 +2182,24 @@ def validate_tasks(
     # whichever comes first; a failing check names the offending task IDs.
     task_bodies: list[tuple[str, str]] = _collect_task_bodies(content)
 
+    # Task records (I13) and the withdrawn skip set (AD16): a withdrawn task
+    # (Status Withdrawn or Skipped) is skipped by the per-task field checks, the
+    # test-naming check, the Phase 3 audit and coverage.
+    records = _task_records(content)
+    withdrawn_ids = frozenset(r.task_id for r in records if r.state == "withdrawn")
+    live_bodies = [(tid, body) for tid, body in task_bodies if tid not in withdrawn_ids]
+
     def _tasks_missing(pattern):
-        return [tid for tid, body in task_bodies if not pattern.search(body)]
+        return [tid for tid, body in live_bodies if not pattern.search(body)]
 
     # Required per-task fields (FAIL). Mirrors the tasks template and the
     # "Required per-task fields" list in SKILL.md / phase-tasks.md. (Test
     # function names are checked separately, below, as an advisory warning.)
+    # Each marker is matched literally (Set 4 AD9); a FAIL detail quotes a
+    # task's near-miss marker and states the literal-marker rule.
+    approved = _tasks_md_approved(content)
     required_task_fields = [
-        ("Requirement", re.compile(r"\*\*Requirement:\*\*\s*R\d+")),
+        ("Requirement", TASK_REQUIREMENT_FIELD_PATTERN),  # value rule: AD10
         ("Description", re.compile(r"\*\*Description:\*\*")),
         ("Files", re.compile(r"\*\*Files:\*\*")),
         ("Dependencies", re.compile(r"\*\*Dependencies:\*\*")),
@@ -1711,22 +2207,41 @@ def validate_tasks(
         ("Verification", re.compile(r"\*\*Verification:\*\*")),
     ]
     for field_name, field_pattern in required_task_fields:
+        if field_name == "Requirement":
+            _check_requirement_field(live_bodies, result)
+            continue
         missing = _tasks_missing(field_pattern) if task_bodies else []
         result.add(
             f"tasks.md every task has **{field_name}:**",
             not missing,
-            f"Missing in: {', '.join(missing)}" if missing else "",
+            _literal_marker_detail(field_name, missing, task_bodies) if missing else "",
         )
 
-    # Acceptance Criteria + GIVEN/WHEN/THEN, per task.
+    # Acceptance Criteria + GIVEN/WHEN/THEN, per task. The marker tightens to
+    # the literal `**Acceptance Criteria:**` (AD9). On an approved tasks.md an
+    # *embellished* marker (a near-miss and no literal one) is WARN with
+    # APPROVED_FIX_LATER_NOTE; a *wholly missing* one stays FAIL. Both are added
+    # under the one name, so --fail-keys counts it once.
     ac_missing = (
-        _tasks_missing(re.compile(r"\*\*Acceptance Criteria")) if task_bodies else []
+        _tasks_missing(re.compile(r"\*\*Acceptance Criteria:\*\*")) if task_bodies else []
     )
-    result.add(
-        "tasks.md every task has **Acceptance Criteria**",
-        not ac_missing,
-        f"Missing in: {', '.join(ac_missing)}" if ac_missing else "",
-    )
+    bodies_by_id = dict(task_bodies)
+    embellished = [t for t in ac_missing
+                   if _near_miss_marker("Acceptance Criteria", bodies_by_id[t]) is not None]
+    wholly_missing = [t for t in ac_missing if t not in embellished]
+    if not ac_missing:
+        result.add(AC_MARKER_CHECK, True, "")
+    elif approved:
+        if wholly_missing:
+            result.add(AC_MARKER_CHECK, False,
+                       _literal_marker_detail("Acceptance Criteria", wholly_missing, task_bodies))
+        if embellished:
+            result.add(AC_MARKER_CHECK, False,
+                       _literal_marker_detail("Acceptance Criteria", embellished, task_bodies)
+                       + " " + APPROVED_FIX_LATER_NOTE, warn_only=True)
+    else:
+        result.add(AC_MARKER_CHECK, False,
+                   _literal_marker_detail("Acceptance Criteria", ac_missing, task_bodies))
     gwt_missing = _tasks_missing(GWT_PATTERN) if task_bodies else []
     result.add(
         "tasks.md every task's acceptance criteria use GIVEN/WHEN/THEN format",
@@ -1744,7 +2259,8 @@ def validate_tasks(
     # cross-reference delegations are surfaced as audit PASS checks (R4 AC#4).
     if profile["test_name_pattern"] is not None:
         failing_no_test, failing_bad_override, overrides, crossrefs = (
-            _audit_test_requirements(task_bodies, profile["test_name_pattern"])
+            _audit_test_requirements(task_bodies, profile["test_name_pattern"],
+                                     skip=withdrawn_ids)
             if task_bodies else ([], [], [], [])
         )
         result.add(
@@ -1772,17 +2288,39 @@ def validate_tasks(
                 True,
                 f"Count: {len(crossrefs)}, tasks: {', '.join(crossrefs)}",
             )
+        for tid, body in live_bodies:
+            mixed = _override_mixed_names(body, profile["test_name_pattern"])
+            if mixed:
+                result.add(
+                    OVERRIDE_MIXED_CHECK,
+                    False,
+                    f"{tid}: its **Tests:** field opens with **Tests:** none — <reason> "
+                    f"and also names {', '.join(mixed)}; an override declares no tests, "
+                    "so remove the names or the override line",
+                    warn_only=True,
+                )
 
-    # Requirement coverage — check all spec R-numbers are covered by tasks
-    has_req = bool(TASK_REQUIREMENT_REF_PATTERN.search(content))
+    # Task states (AD15, AD16): one status WARN per task at most, the withdrawn
+    # PASS and reason FAIL, and the blocked-record FAIL.
+    _check_task_states(records, result)
+    _check_dependencies_format(records, approved, result)
+    _check_summary_agreement(content, records, approved, result)
+    _check_no_deferred_dispositions(content, result)
+
+    # Requirement coverage (AD11): the union of read_requirement_ids over every
+    # `**Requirement:**` field in each task body, withdrawn tasks skipped. It runs
+    # when at least one body holds the field; a tasks.md with no task heading
+    # keeps the check, read over the whole file.
+    if task_bodies:
+        req_texts = [body for tid, body in task_bodies if tid not in withdrawn_ids]
+        has_req = any(TASK_REQUIREMENT_FIELD_PATTERN.search(body) for _tid, body in task_bodies)
+    else:
+        req_texts = [content]
+        has_req = bool(TASK_REQUIREMENT_FIELD_PATTERN.search(content))
     spec_content = read_file(resolve_artifact(spec_dir, "spec.md"))
     if spec_content is not None and has_req:
         spec_reqs = set(REQUIREMENT_ID_PATTERN.findall(spec_content))
-        # Extract individual R-numbers from Requirement lines (e.g., "R1, R2, R3")
-        task_reqs = set()
-        for match in TASK_REQUIREMENT_REF_PATTERN.finditer(content):
-            for r_num in re.findall(r"R(\d+)", match.group(1)):
-                task_reqs.add(r_num)
+        task_reqs = _requirement_ids_in(req_texts)
         uncovered = spec_reqs - task_reqs
         if uncovered:
             missing_labels = ", ".join(f"R{r}" for r in sorted(uncovered, key=int))
@@ -1815,7 +2353,7 @@ _PY_TEST_NAME = re.compile(r"test_\w+")
 _JAVA_TEST_NAME = re.compile(r"test[a-zA-Z0-9]+|[a-zA-Z0-9]+Test")
 
 
-def _declared_test_names(task_bodies: list) -> list:
+def _declared_test_names(task_bodies: list, *, skip: frozenset = frozenset()) -> list:
     """I4. AD8's declared tests: the distinct backticked names matched by the
     python or java `test_name_pattern` in the `**Tests:**` field of a
     code-touching task with no R4 override. First-seen order is task order,
@@ -1824,17 +2362,15 @@ def _declared_test_names(task_bodies: list) -> list:
         LANGUAGE_PROFILES[lang]["test_name_pattern"] for lang in ("python", "java")
     ]
     seen: list = []
-    for _tid, body in task_bodies:
-        if not _is_code_touching(body) or _r4_override_reason(body) is not None:
+    for tid, body in task_bodies:
+        if tid in skip or not _is_code_touching(body) or _r4_override_reason(body) is not None:
             continue
         field = _extract_tests_field(body)
         hits = sorted(
             (m.start(), m.group(0)) for pat in patterns for m in pat.finditer(field)
         )
         for _pos, tok in hits:
-            name = tok.strip("`")
-            if name.endswith("()"):
-                name = name[:-2]
+            name = _test_name_from_token(tok)  # AD13: node-ids reduce first
             if name not in seen:
                 seen.append(name)
     return seen
@@ -2005,14 +2541,26 @@ def _format_stack_mismatch(mismatch: StackMismatch, spec_dir: Path) -> str:
     return " ".join(parts)
 
 
-def _not_found_detail(root: Path) -> str:
-    """O6's detail for a declared test the search did not find."""
-    return (
+_RENAME_HINT_LIMIT = 3
+
+
+def _not_found_detail(root: Path, renames: Optional[tuple] = None, name: str = "") -> str:
+    """O6's detail for a declared test the search did not find. With `renames`
+    (I18's result, passed only when it lists a candidate) it ends with AD18's
+    sentence; with the root alone it is Set 5's text unchanged."""
+    detail = (
         f'Not found under {_shown(root)} (see the "Not searched:" line). Next: '
         "write the test; if it was renamed, update the task's **Tests:** field; "
         "if it lives in a directory not searched, re-run with --project-root "
         "naming that directory."
     )
+    if renames and renames[0]:
+        items, more = renames
+        listed = ", ".join(f"{d} in {_shown(f)}" for d, f in items)
+        tail = f" and {more} more" if more else ""
+        detail += (f" Possible rename (a definition whose name begins with {name}; it may be "
+                   f"a sibling test): {listed}{tail}.")
+    return detail
 
 
 def validate_completion_gate(
@@ -2093,19 +2641,22 @@ def validate_completion_gate(
                 f"{stack} — declared tests: unknown (no tasks.md)",
             )
             return result
-        declared = _declared_test_names(_collect_task_bodies(content))
+        records = _task_records(content)
+        withdrawn = frozenset(r.task_id for r in records if r.state == "withdrawn")
+        declared = _declared_test_names(_collect_task_bodies(content), skip=withdrawn)
         if language_source == "auto-detect" and declared:
             result.add(
                 "R5: completion-gate not run — stack fell back to generic",
                 False,
                 _fallback_detail(spec_dir, project_root, declared),
             )
-            return result
-        result.add(
-            "R5: completion-gate skipped",
-            True,
-            f"{stack} — {len(declared)} declared test name(s) not checked",
-        )
+        else:
+            result.add(
+                "R5: completion-gate skipped",
+                True,
+                f"{stack} — {len(declared)} declared test name(s) not checked",
+            )
+        _add_blocked_listing(records, None, result)
         return result
 
     if content is None:
@@ -2114,14 +2665,11 @@ def validate_completion_gate(
         return result
 
     task_bodies = _collect_task_bodies(content)
-    # Each (task, name) the existence loop checks: today's extraction, which
-    # includes names quoted in a `**Tests:** none — <reason>` field (I3).
-    lookups = [
-        (tid, name)
-        for tid, body in task_bodies
-        if _is_code_touching(body)
-        for name in _extract_test_names(body, pattern)
-    ]
+    records = _task_records(content)
+    withdrawn = frozenset(r.task_id for r in records if r.state == "withdrawn")
+    # Each (task, name, blocked) the existence loop checks (I17, AD17). The
+    # search trigger and the loop read this one list.
+    lookups = _existence_lookups(records, pattern)
     if lookups:
         if search is None:
             search = ExistenceSearch(project_root, language)
@@ -2135,7 +2683,7 @@ def validate_completion_gate(
 
     # Re-emit the R4 override + AD10 cross-reference audits (both-gates, R4 AC#4).
     _no_test, _bad_override, overrides, crossrefs = _audit_test_requirements(
-        task_bodies, pattern
+        task_bodies, pattern, skip=withdrawn
     )
     if overrides:
         result.add(
@@ -2150,17 +2698,39 @@ def validate_completion_gate(
             f"Count: {len(crossrefs)}, tasks: {', '.join(crossrefs)}",
         )
 
+    for r in records:
+        if r.state == "withdrawn":
+            continue
+        mixed = _override_mixed_names(r.body, pattern)
+        if mixed:
+            result.add(
+                OVERRIDE_MIXED_CHECK,
+                False,
+                f"{r.task_id}: its **Tests:** field opens with **Tests:** none — <reason> "
+                f"and also names {', '.join(mixed)}; an override declares no tests, "
+                "so remove the names or the override line",
+                warn_only=True,
+            )
+
     # R5 existence check: one exists() call per (task, name), just before its
     # line is added (AD14's choke point), so a name repeated across tasks
-    # yields one line per task.
-    for tid, name in lookups:
+    # yields one line per task. A blocked task's line is WARN whatever
+    # --strict-r5 says (AD17).
+    unwritten: dict = {}
+    for tid, name, blocked in lookups:
         found = search.exists(name)
+        detail = ""
+        if not found:
+            items, more = search.possible_renames(name)
+            detail = _not_found_detail(search.root, (items, more) if items else None, name)
         result.add(
             f"R5: test function exists — {tid}/{name}",
             found,
-            "" if found else _not_found_detail(search.root),
-            warn_only=not strict_r5,
+            detail,
+            warn_only=not strict_r5 or blocked,
         )
+        if blocked and not found and name not in unwritten.setdefault(tid, []):
+            unwritten[tid].append(name)
     if not lookups:
         result.add(
             "R5: completion-gate — no code-touching tasks with declared tests",
@@ -2168,7 +2738,41 @@ def validate_completion_gate(
             "nothing to existence-check",
         )
 
+    _add_blocked_listing(records, unwritten, result)
     return result
+
+
+def _existence_lookups(records: list, pattern) -> list:
+    """I17. (task_id, name, blocked) for every name `_extract_test_names`
+    returns for a code-touching task that is not withdrawn, in task then
+    field order (AD17)."""
+    return [
+        (r.task_id, name, r.state == "blocked")
+        for r in records
+        if r.state != "withdrawn" and _is_code_touching(r.body)
+        for name in _extract_test_names(r.body, pattern)
+    ]
+
+
+def _add_blocked_listing(records: list, unwritten: Optional[dict], result: ValidationResult) -> None:
+    """O6c (AD17, R12). One `tasks.md blocked task listed` WARN per blocked
+    task, in task order, naming its owner, trigger and capability; with
+    `unwritten` (a code stack), also its declared tests that were not found.
+    A missing record part prints `(not recorded)`."""
+    for r in records:
+        if r.state != "blocked":
+            continue
+        rec = r.blocked or BlockedRecord(None, None, None, ())
+
+        def part(value):
+            return _shown(value) if value else "(not recorded)"
+
+        detail = (f"{r.task_id}: owner {part(rec.owner)}; re-evaluate when {part(rec.trigger)}; "
+                  f"capability tested {part(rec.capability)}")
+        names = (unwritten or {}).get(r.task_id)
+        if unwritten is not None and names:
+            detail += f"; declared tests not yet written: {', '.join(names)}"
+        result.add("tasks.md blocked task listed", False, detail, warn_only=True)
 
 
 # ---------------------------------------------------------------------------
@@ -2189,11 +2793,11 @@ def validate_completion_gate(
 # cascade machinery is preserved (no `cfc_consistency.py` in v1); only the
 # file-format parser is shared.
 
-# PLAN_FEATURE_ID_LINE_RE, TASKS_CHECKBOX_WITH_CFC_RE, and the Feature-Breakdown
-# feature resolution all come from cfc_parser now (the shared format owner), so
-# the producer and consumer can't drift on these cross-skill seam grammars
-# (audit R2.3). They are imported above (the first two under their historical
-# local aliases; feature resolution via feature_breakdown_numbers).
+# PLAN_FEATURE_ID_LINE_RE, the task-line tag reader find_cfc_tag_occurrences
+# (Set 4 AD2) and the Feature-Breakdown feature resolution all come from
+# cfc_parser (the shared format owner), so the producer and consumer can't drift
+# on these cross-skill seam grammars (audit R2.3). They are imported above
+# (feature resolution via feature_breakdown_numbers).
 
 
 def find_plan_root(spec_dir: Path) -> Optional[Path]:
@@ -2242,9 +2846,77 @@ def _spec_then_line_cfc_tags(spec_content: str) -> list[int]:
     return extract_cfc_tags(spec_content)
 
 
-def _tasks_checkbox_cfc_tags(tasks_content: str) -> list[int]:
-    """Extract CFC numbers from `[CFC-N]` tags on tasks.md checkbox lines."""
-    return [int(m.group(1)) for m in TASKS_CHECKBOX_WITH_CFC_RE.finditer(tasks_content)]
+_UNREAD_REASONS = {
+    "standalone": "unread: the spec is standalone",
+    "no-plan": "unread: no blueprint/PLAN.md was found",
+    "no-cfc-section": "unread: PLAN has no Cross-Feature Contracts section",
+}
+
+
+def _check_task_tag_binding(tasks_content: str, context: str, cfc_entries,
+                            feature_number: Optional[int], result: ValidationResult) -> None:
+    """I15, AD4 (R3). One WARN `tasks.md [CFC-<n>] tag binds` per CFC with an
+    unbound occurrence, listing every unbound location. Occurrences on the
+    Summary table's lines are exempt. `context` is one of "bound",
+    "standalone", "no-plan", "no-cfc-section"; outside "bound" every
+    occurrence is unread. A withdrawn task's task-line tag is read like any
+    other (it binds here; only the enforcement check drops it)."""
+    table = parse_summary_table(tasks_content)
+    lo, hi = table.line_range if table is not None else (0, -1)
+    by_number: dict = {}
+    for occ in find_cfc_tag_occurrences(tasks_content):
+        if lo <= occ.lineno <= hi:
+            continue
+        by_number.setdefault(occ.number, []).append(occ)
+    entries = {e["number"]: e for e in cfc_entries}
+    for n, occs in by_number.items():
+        reason = _UNREAD_REASONS.get(context)
+        if context == "bound":
+            entry = entries.get(n)
+            if entry is None:
+                reason = f"unread: CFC-{n} is absent from the current PLAN"
+            elif (feature_number not in entry["participating"]
+                  and feature_number not in entry["enforcement_owners"]):
+                reason = (f"unread: F{feature_number} is neither Participating nor an "
+                          f"Enforcement owner of CFC-{n}")
+        off_task = reason is None
+        if reason is not None:
+            unbound, has_bound = occs, False
+        else:
+            unbound = [o for o in occs if not o.on_task_line]
+            has_bound = len(unbound) < len(occs)
+            reason = "off a task line, so it binds nothing"
+        if not unbound:
+            continue
+        seen: set = set()
+        locations = []
+        for o in unbound:
+            if o.lineno in seen:
+                continue
+            seen.add(o.lineno)
+            locations.append(f"line {o.lineno}: {_shown(o.line.strip())}")
+        detail = f"CFC-{n}: {reason}: {'; '.join(locations)}"
+        if off_task:
+            detail += (" — remove the duplicate tag" if has_bound
+                       else " — put the tag on the task heading line")
+        result.add(f"tasks.md [CFC-{n}] tag binds", False, detail, warn_only=True)
+
+
+def _enforcement_cfc_tags(tasks_content: str) -> tuple:
+    """C4. (bound, withdrawn_only): `bound` maps each CFC number to True when a
+    task line of a task that is not withdrawn carries it (I4); `withdrawn_only`
+    maps a number carried only by withdrawn tasks' lines to the first such task."""
+    withdrawn = {r.task_id for r in _task_records(tasks_content) if r.state == "withdrawn"}
+    bound: set = set()
+    withdrawn_only: dict = {}
+    for occ in find_cfc_tag_occurrences(tasks_content):
+        if not occ.on_task_line:
+            continue
+        if occ.task_id is not None and occ.task_id in withdrawn:
+            withdrawn_only.setdefault(occ.number, occ.task_id)
+        else:
+            bound.add(occ.number)
+    return bound, {n: t for n, t in withdrawn_only.items() if n not in bound}
 
 
 def validate_cfc_consumer(
@@ -2294,6 +2966,8 @@ def validate_cfc_consumer(
         )
         return
     if identifier == "n/a":
+        if phase == "tasks":
+            _check_task_tag_binding(artifact_content, "standalone", [], None, result)
         if has_cfc_section:
             # Q11 — silent opt-out vector guard. passed=False+warn_only emits WARN.
             result.add(
@@ -2333,6 +3007,8 @@ def validate_cfc_consumer(
             False,
             f"spec claims {identifier} binding but no blueprint/PLAN.md exists",
         )
+        if phase == "tasks":
+            _check_task_tag_binding(artifact_content, "no-plan", [], feature_number, result)
         return
 
     # Check identifier resolves to a feature in PLAN's Feature Breakdown.
@@ -2352,7 +3028,10 @@ def validate_cfc_consumer(
         return
 
     if not has_cfc_section:
-        # PLAN exists but has no CFC section → no checks to run.
+        # PLAN exists but has no CFC section → no binding checks to run; a
+        # task-line tag is reported as unread (R3).
+        if phase == "tasks":
+            _check_task_tag_binding(artifact_content, "no-cfc-section", [], feature_number, result)
         return
 
     # CFC binding checks.
@@ -2430,7 +3109,8 @@ def validate_cfc_consumer(
     # tasks.md must contain a [CFC-N]-tagged task.
     if phase == "tasks":
         # artifact_content is tasks.md here.
-        tasks_tags = _tasks_checkbox_cfc_tags(artifact_content)
+        tasks_tags, withdrawn_only = _enforcement_cfc_tags(artifact_content)
+        _check_task_tag_binding(artifact_content, "bound", cfc_entries, feature_number, result)
         owning_cfcs = [
             e for e in cfc_entries
             if feature_number in e["enforcement_owners"]
@@ -2442,14 +3122,26 @@ def validate_cfc_consumer(
                     f"tasks.md carries [CFC-{n}] enforcement task",
                     True,
                 )
+            elif n in withdrawn_only:
+                result.add(
+                    f"tasks.md carries [CFC-{n}] enforcement task",
+                    False,
+                    f"feature {identifier} is named in CFC-{n}'s Enforcement prose as "
+                    f"artifact owner; its enforcing task {withdrawn_only[n]} is withdrawn, "
+                    f"so its [CFC-{n}] tag does not count; tag a task that is not "
+                    f"withdrawn with [CFC-{n}] on its task heading line or on a checkbox "
+                    f"bullet in its detail block.",
+                )
             else:
                 result.add(
                     f"tasks.md carries [CFC-{n}] enforcement task",
                     False,
-                    f"feature {identifier} is named in CFC-{n}'s Enforcement "
-                    f"prose as artifact owner; tasks.md must contain a "
-                    f"`[CFC-{n}]`-tagged task implementing the verifying "
-                    f"artifact named in that Enforcement field",
+                    f"feature {identifier} is named in CFC-{n}'s Enforcement prose as "
+                    f"artifact owner; tasks.md must tag the verifying task with [CFC-{n}] "
+                    f"on its task heading line (### - [ ] T<k>: … [CFC-{n}]) or on a "
+                    f"checkbox bullet in its detail block; a tag elsewhere in a task body, "
+                    f"in the summary table, inside code or inside an HTML comment does "
+                    f"not count.",
                 )
 
 

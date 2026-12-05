@@ -1,0 +1,11 @@
+{
+  "_kind": "static",
+  "_origin": "synthetic \u2014 hand-written tasks.md shapes (Set 4 T8, design [SEAL-09]; owner decision 2026-12-04). Nothing is copied from the gitignored specs/.",
+  "_purpose": "Anchors test_synthetic_shape_task_count_verdicts_before_and_after_r17 \u2014 the task-count half of is_shipped under the pre-Set-4 rule and R17's, one fixture per flip shape.",
+  "files": {
+    "all_headings_ticked_flip.md": "c7f1e2fdc34a1a80fce1a38a63bec38c08b975844e25943cd6dab77e4562c83d",
+    "bullet_form.md": "367c89abc25e1f6e964feff6ea8545d702a3b64e562849812e33b614330cb0aa",
+    "open_questions_only_ticks.md": "a067d72ee8c8cb121d834bf58f9b06a75835f95adff2aa95feaecb9e8980a8f3",
+    "stale_and_decorated_status.md": "650029e07cc5f3228fecb21cb3f693bb58963dfff4af2bb47399bbb74f28b120"
+  }
+}

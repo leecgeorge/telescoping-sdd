@@ -117,7 +117,7 @@ Each feature becomes a candidate for `/spec-driven-dev`, following the implement
 
 ## Bound-Spec Immutability — Implications of PLAN Edits
 
-Once a feature has **shipped** (Phase 4 complete in `spec-driven-dev`: all phases approved, all task boxes ticked, and `tasks.md`'s `## Approval` hash matches current content), its `spec.md` becomes a **historical commitment** to the PLAN state at ship time. When you edit PLAN.md mid-stream and the edit affects a feature whose spec has shipped, you must NOT plan for that shipped spec to be edited in-place to absorb your change — that would falsify the audit trail (the spec would claim to have committed to text it didn't commit to) and break load-bearing tag-binding semantics (`[CFC-N]` tags point at "the contract this feature shipped against," not "the contract as it now reads").
+Once a feature has **shipped** (Phase 4 complete in `spec-driven-dev`: all phases approved, every task closed — each task's Summary-table Status decides, `Done` or `Withdrawn` closing it, and a `Blocked (environment)` task keeps the feature in flight — and `tasks.md`'s `## Approval` hash matches current content), its `spec.md` becomes a **historical commitment** to the PLAN state at ship time. When you edit PLAN.md mid-stream and the edit affects a feature whose spec has shipped, you must NOT plan for that shipped spec to be edited in-place to absorb your change — that would falsify the audit trail (the spec would claim to have committed to text it didn't commit to) and break load-bearing tag-binding semantics (`[CFC-N]` tags point at "the contract this feature shipped against," not "the contract as it now reads").
 
 **Before Phase 4 completes**, the feature is *in flight* — its spec, design, and tasks can all be amended in place via SDD's existing hash-and-cascade flow, because no code has shipped yet and amendment is cheap. The immutability rule applies only after the feature ships.
 
@@ -161,7 +161,7 @@ Bound-Spec Immutability (above) governs *shipped feature artifacts* downstream o
 
 | Altitude | What's immutable | Trigger | Detection |
 |---|---|---|---|
-| `spec.md` / `design.md` / `tasks.md` | Phase-4 complete (shipped) | All tasks ticked + content hash matches | `validate_blueprint.py orphaned-stale-content` WARN (CFC tag binding only) |
+| `spec.md` / `design.md` / `tasks.md` | Phase-4 complete (shipped) | Every task closed (the Summary-table Status decides) + content hash matches | `validate_blueprint.py orphaned-stale-content` WARN (CFC tag binding only) |
 | PLAN `### F<n>:` row + bullets | Milestone checkbox `[x]` | `^- \[[ xX]\] F<n>\b` in `## Milestones` (closed iff the matched checkbox is `[x]`) | None — author + synthesizer discipline |
 
 The remediation pattern is identical at both altitudes: when a PLAN update (or a CFC content edit, or a panelist proposal at panel-review time) creates an obligation that *would* require editing a closed feature, route the obligation to a new amending feature in `## Feature Breakdown`, or to an in-flight unbound feature that can absorb it, or to the relevant `M*N Deliverable` narrative explaining who actually ships the artefact. Never edit a `[x]`-bound feature row in place — not even to add a single AC bullet that cross-references a CFC. The deferred-amendment-avoidance pattern preserves the audit trail.

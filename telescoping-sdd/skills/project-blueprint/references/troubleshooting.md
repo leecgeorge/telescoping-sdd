@@ -42,6 +42,9 @@ Otherwise the copies differ only cosmetically (terminology mapping, example word
 
 - **Cause:** Advisory checks found issues that don't block progress
 - **Solution:** Review each WARN item. Fix if easy, otherwise note as a follow-up. Warnings don't block approval but may indicate incomplete thinking.
+- **Limits worth knowing:**
+  - A `- [ ] Q<n>:` line gates even inside a fenced block or an HTML comment, because that rule reads the unmasked text; an unlabelled unchecked item inside an HTML comment in `## Open Questions` does not count.
+  - A missing heading whose text holds a backtick, for example `` ### R3: The `x` flag ``, is quoted in a double-backtick span with one space inside each end, `` HEADING-DIFF: missing ### R3: The `x` flag ``, as CommonMark requires for a span that holds a backtick (the two padding spaces are stripped, so the span's content is exactly the stdout line).
 
 ## Panel keeps raising the same concern across passes
 

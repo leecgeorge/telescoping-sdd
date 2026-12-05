@@ -98,7 +98,7 @@ The producer subclasses the shared `CFCEntry` to add `structured_content_hash()`
 
 ### Producer/consumer symmetry contract
 
-`scripts/tests/test_cfc_parser_contract.py` asserts producer and consumer return identical results for the same PLAN text: identical CFC numbers, identical Participating lists, identical Enforcement owners, identical THEN-line tags, identical empty results for an absent section, plus six named edge cases (leading-zero `CFC-007` rejected, near-miss header invisible, fenced-code THEN non-binding, NBSP participating value, multi-digit `[CFC-100]` non-collision, and a missing `Per-feature AC` field still parsing). **One regex is not shared:** the `tasks.md` checkbox-tag matcher (`^[ \t]*-\s+\[[ xX]\]\s+[^\n]*?\[CFC-(\d+)\]`) is kept byte-identical in each validator but is not routed through `cfc_parser.py`, so the contract test does not cover it — a latent drift surface worth noting.
+`scripts/tests/test_cfc_parser_contract.py` asserts producer and consumer return identical results for the same PLAN text: identical CFC numbers, identical Participating lists, identical Enforcement owners, identical THEN-line tags, identical empty results for an absent section, plus six named edge cases (leading-zero `CFC-007` rejected, near-miss header invisible, fenced-code THEN non-binding, NBSP participating value, multi-digit `[CFC-100]` non-collision, and a missing `Per-feature AC` field still parsing). The `tasks.md` tag reader is shared too (Set 4): the consumer reads `cfc_parser.find_cfc_tag_occurrences` and the producer `cfc_parser.task_line_cfc_tags`, each pinned by identity in the contract test, so the tasks side has no private regex left.
 
 ---
 
@@ -145,7 +145,7 @@ Binding checks run only when the identifier resolves **and** a CFC section exist
 
 **Spec binding (`phase="spec"`).** For each CFC whose **Participating** list includes this feature: tag present on a THEN line → **PASS** `spec.md carries [CFC-{n}] binding tag`; absent → **FAIL** same name (*"required: `[CFC-{n}]` on a THEN line within **Acceptance Criteria:**"*). A **misplaced tag** (any `[CFC-N]` outside a THEN line) yields a distinct **FAIL** `spec.md [CFC-{n}] tag location` quoting the offending line. Two **mid-stream drift WARNs**: a present tag whose CFC no longer exists, or whose feature is no longer Participating.
 
-**Enforcement task (`phase="tasks"`).** For each CFC whose **Enforcement** prose names this feature (word-boundary `\bF(\d+)\b`): a `[CFC-N]`-tagged checkbox in `tasks.md` (`^[ \t]*-\s+\[[ xX]\]\s+[^\n]*?\[CFC-(\d+)\]`, accepting indented sub-tasks and checked boxes) → **PASS**; absent → **FAIL** `tasks.md carries [CFC-{n}] enforcement task`.
+**Enforcement task (`phase="tasks"`).** For each CFC whose **Enforcement** prose names this feature (word-boundary `\bF(\d+)\b`): a `[CFC-N]` tag on a task line of `tasks.md` → **PASS**; absent → **FAIL** `tasks.md carries [CFC-{n}] enforcement task`. The primary form is the tag at the end of the task heading line, `### - [ ] T<k>: <title> [CFC-N]`; a checkbox bullet in the task's detail block (or, in a file with no task headings, a checkbox bullet outside `## Open Questions`, `## Success Criteria`, `## Approval` and `## Panel Review`) also counts. Every tag on a task line binds. A tag inside code, an HTML comment or `## Panel Review` binds nothing, and a withdrawn task's tag does not satisfy the check. A tag that binds nothing draws the WARN `tasks.md [CFC-{n}] tag binds`.
 
 **GWT nuance.** The general AC gate `GWT_PATTERN = re.compile(r"GIVEN\s+.+\n\s*(?:[-*]\s+)?WHEN\s+.+\n\s*(?:[-*]\s+)?THEN\s+.+", re.MULTILINE)` matches three consecutive GIVEN/WHEN/THEN lines, each optionally led by a `- `/`* ` bullet. A **bullet-style** AC (`- GIVEN` / `- WHEN` / `- THEN … [CFC-1]`) therefore both *binds* under the CFC THEN-matcher and *passes* the general gate (the `(?:[-*]\s+)?` groups absorb the bullet). A **true single-line compression** (`WHEN … THEN … [CFC-1]`) is **not** a binding — the line does not start with `THEN`, so it is reported as a misplaced tag and the binding FAILs.
 
@@ -159,14 +159,14 @@ Binding checks run only when the identifier resolves **and** a CFC section exist
 |---|---|---|
 | **`not-started`** | No spec exists | `spec.md` missing |
 | **`pre-Phase-1`** | Drafting, not yet approved | `spec.md` exists but its `## Approval` hash is absent / stale / `pending` |
-| **`in-flight`** | Spec approved, not yet shipped | `spec.md` approved but not all of `design.md` + `tasks.md` approved-and-ticked |
-| **`shipped`** | Phase 4 complete, immutable | all three approved **and** every task ticked **and** `tasks.md`'s stored hash matches current content |
+| **`in-flight`** | Spec approved, not yet shipped | `spec.md` approved but `design.md` or `tasks.md` not approved, or some task still open |
+| **`shipped`** | Phase 4 complete, immutable | all three approved **and** every task closed **and** `tasks.md`'s stored hash matches current content |
 
 A spec is **bound** precisely when it is `shipped`. Approval requires both a `## Approval` header and the literal `- [x] Approved to proceed` checkbox (matched case-insensitively, `[xX]`) plus a verifying Content Hash.
 
 ### Ship signal (Q4 + decision A)
 
-There is **no separate ship-ceremony marker**. Per **Q4**, *the matching hash IS the ship signal*: `shipped` is derived from `all_tasks_ticked(tasks) AND approval_hash_matches(tasks)`. If an author ticks the last box *after* stamping — so the stored hash no longer matches — the feature stays `in-flight` (derived-coherence). Per **decision A**, `shipped` additionally requires **at least one ticked task checkbox**: a narrative-only `tasks.md` with zero checkboxes cannot ship (no implementation work to make immutable). Checkbox counting is scoped to boxes *before* the `## Approval` heading, so the approval marker is never miscounted.
+There is **no separate ship-ceremony marker**. Per **Q4**, *the matching hash IS the ship signal*: `shipped` is derived from `all_tasks_closed(tasks) AND approval_hash_matches(tasks)`. Each task heading is closed by its Summary-table Status: `Done`, `Withdrawn` or `Skipped` close it, `Blocked (environment)`, `Not Started` and `In Progress` leave it open, and an unrecognised Status counts as open; a heading with no Summary row or an empty Status is closed iff ticked. A task-shaped heading inside a fence or an HTML comment is not a task. If an author closes the last task *after* stamping — so the stored hash no longer matches — the feature stays `in-flight` (derived-coherence). Per **decision A**, `shipped` additionally requires **at least one task line**: a narrative-only `tasks.md` cannot ship (no implementation work to make immutable). A file with no task headings falls back to its checkbox bullets, every one ticked, outside `## Open Questions`, `## Success Criteria`, `## Approval` and `## Panel Review`.
 
 ### Per-CFC content-hash sub-block
 
@@ -234,9 +234,9 @@ Decision IDs are cited as rationale comments throughout the code. They fall into
 | **M2** | Whole-number / word-boundary matching | `[CFC-1]` must not match inside `[CFC-10]`; `F1` must not match inside `F11`. Tags compare the captured integer; feature IDs use `\bF(\d+)\b`. |
 | **M5 / P7** | Identifier-line skip rule (five cases) | Consumer keys off the `**PLAN feature identifier:**` line; M5 defines the binding signal, P7 refines it into the five enumerated cases (incl. resolution scoped to `## Feature Breakdown`). |
 | **P6** | Silent-extractor-failure guard | A near-miss `## Cross-Feature Contracts` header FAILs instead of making the whole section parse as absent. |
-| **Q4** | Derived-coherence ship signal | "shipped" is derived (all approved + all ticked + `tasks.md` hash matches); the matching hash *is* the ship signal — no ceremony marker. A stale stamp after a late tick keeps the feature in-flight. |
+| **Q4** | Derived-coherence ship signal | "shipped" is derived (all approved + every task closed by its Status + `tasks.md` hash matches); the matching hash *is* the ship signal — no ceremony marker. A stale stamp after a late change keeps the feature in-flight. |
 | **Q11** | Silent-opt-out guard | `n/a` identifier while PLAN has an active CFC section → WARN. |
-| **decision A** | No vacuous ship | A narrative-only `tasks.md` (zero checkboxes) cannot be "shipped" even when fully approved. |
+| **decision A** | No vacuous ship | A narrative-only `tasks.md` (no task line) cannot be "shipped" even when fully approved. |
 | **decision B** | `n/a` + stale tags | `n/a` identifier while `spec.md` still carries `[CFC-N]` THEN-line tags → per-tag WARN. |
 | **decision C** | Shared parser + symmetry test | One parser module owns all regexes and `CFCEntry`; `test_cfc_parser_contract.py` locks producer/consumer symmetry. From an architect-A1 / code-quality-P1 review finding. |
 | **decision E** | Approve gates on validation | `--approve` refuses to stamp a document whose validation FAILs (prints `Refusing to approve …: validation FAILed.`, exits non-zero) unless `--force` is passed. |

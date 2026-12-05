@@ -36,7 +36,7 @@ BLUEPRINT_BARE_PATTERN = re.compile(r"\bF(\d+)\b")
 BLUEPRINT_HEADING_PATTERN = re.compile(r"^###[ \t]+(?:- \[[ xX]\] )?F(\d+)\b", re.MULTILINE)
 
 # SDD tier (letter T). No analogue existed in validate_spec.py before this feature;
-# does NOT reuse the colon-requiring TASK_ENTRY_PATTERN.
+# does NOT reuse the colon-requiring, fence-aware cfc_parser.TASK_HEADING_PATTERN.
 SDD_BARE_PATTERN = re.compile(r"\bT(\d+)\b")
 SDD_HEADING_PATTERN = re.compile(r"^###[ \t]+(?:- \[[ xX]\] )?T(\d+)\b", re.MULTILINE)
 

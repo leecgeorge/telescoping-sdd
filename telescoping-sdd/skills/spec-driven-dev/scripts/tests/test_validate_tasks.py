@@ -8,6 +8,7 @@ must no longer satisfy the check for ALL tasks (the prior document-wide
 from __future__ import annotations
 
 import importlib
+import re
 import sys
 from pathlib import Path
 
@@ -66,10 +67,12 @@ def _doc(*task_blocks: str) -> str:
         "# Tasks: Demo\n\n## Summary\n\n"
         "| Task | Description | Requirement | Dependencies | Parallel | Status |\n"
         "|------|-------------|-------------|--------------|----------|--------|\n"
-        "| T1 | a | R1 | None | No | Not Started |\n\n"
-        "## Phase 1\n\n"
     )
-    return head + "\n".join(task_blocks) + "\n"
+    # One Summary row per task heading in the blocks (Set 4 R14), each reading
+    # R1 / None as every block's fields do.
+    ids = re.findall(r"^###[ \t]+(?:- \[[ xX]\][ \t]+)?(T\d+):", "\n".join(task_blocks), re.M) or ["T1"]
+    rows = "".join(f"| {tid} | a | R1 | None | No | Not Started |\n" for tid in ids)
+    return head + rows + "\n## Phase 1\n\n" + "\n".join(task_blocks) + "\n"
 
 
 def _check(result, name_substr: str):

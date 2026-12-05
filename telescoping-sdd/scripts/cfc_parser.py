@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from dataclasses import dataclass
 from typing import Optional
 
 
@@ -96,11 +97,10 @@ PLAN_FEATURE_ID_PATTERN = re.compile(
     r"^\*\*PLAN feature identifier:\*\*\s*`(F\d+|n/a)`", re.MULTILINE
 )
 
-# A tasks.md checkbox line carrying a `[CFC-N]` enforcement-task binding. Leading
-# whitespace is allowed so an indented sub-task checkbox counts (per P2-6).
-TASKS_CHECKBOX_CFC_PATTERN = re.compile(
-    r"^[ \t]*-\s+\[[ xX]\]\s+[^\n]*?\[CFC-(\d+)\]", re.MULTILINE
-)
+# A tasks.md `[CFC-N]` enforcement-task binding is read by `find_cfc_tag_occurrences`
+# (consumer) and `task_line_cfc_tags` (producer), below (Set 4 AD2): every tag on a
+# task heading line or a detail-block checkbox bullet, outside code, comments and
+# `## Panel Review`. The single-tag, checkbox-only TASKS_CHECKBOX_CFC_PATTERN is gone.
 
 # A `### F<n>:` feature heading (captures the number).
 FEATURE_HEADING_PATTERN = re.compile(r"^###\s+F(\d+):", re.MULTILINE)
@@ -282,6 +282,362 @@ def detect_near_miss_cfc_header(content: str) -> Optional[str]:
     if m:
         return m.group(0).rstrip()
     return None
+
+
+# ---------------------------------------------------------------------------
+# Shared Markdown code grammar (Set 4 C1, AD1)
+# ---------------------------------------------------------------------------
+
+# Moved verbatim from validate_spec.py (`_FENCE_OPEN_RE`, `_CODE_SPAN_RE`), which
+# now aliases these objects. `collect_ac_citations` reads them unchanged;
+# `mask_code` applies C1's fence rule on top of `FENCE_OPEN_PATTERN`.
+FENCE_OPEN_PATTERN = re.compile(r"^[ \t]*(`{3,}|~{3,})")
+CODE_SPAN_PATTERN = re.compile(r"(?<!`)(`+)(?!`)(.*?)(?<!`)\1(?!`)")
+
+_MAX_FENCE_INDENT = 3
+
+
+def _fence_run(line: str) -> "Optional[tuple[str, int, int]]":
+    """(char, run length, end of run) when `line` (no newline) starts with a
+    fence-shaped run indented at most three spaces (CommonMark; a tab is not
+    an indent here), else None."""
+    m = FENCE_OPEN_PATTERN.match(line)
+    if m is None:
+        return None
+    start = m.start(1)
+    if start > _MAX_FENCE_INDENT or line[:start].strip(" "):
+        return None
+    run = m.group(1)
+    return run[0], len(run), m.end(1)
+
+
+def _fence_opener(line: str) -> "Optional[tuple[str, int]]":
+    """(char, length) when `line` opens a fence under C1's fence rule: a
+    backtick opener whose info string holds a backtick is not an opener."""
+    run = _fence_run(line)
+    if run is None:
+        return None
+    char, length, end = run
+    if char == "`" and "`" in line[end:]:
+        return None
+    return char, length
+
+
+def _fence_closer(line: str) -> "Optional[tuple[str, int]]":
+    """(char, length) when `line` is closer-shaped: indent at most three
+    spaces, a fence run, and nothing after it but whitespace."""
+    run = _fence_run(line)
+    if run is None:
+        return None
+    char, length, end = run
+    if line[end:].strip():
+        return None
+    return char, length
+
+
+def mask_code(text: str, *, spans: bool = True, html_comments: bool = False,
+              mask_unclosed: bool = True) -> str:
+    """I1. Same length and line count as `text`. Blanks fenced code blocks
+    (C1's fence rule; the fence lines included), inline code spans per line
+    when `spans` (an unclosed backtick masks nothing), and HTML comments when
+    `html_comments`, in C1's single left-to-right scan: the first construct to
+    open wins. An unclosed fence or comment runs to end of text, or masks
+    nothing when `mask_unclosed` is False (C1's fail-safe). Spans are
+    recognised even when `spans` is False. Pure.
+
+    Linear time (design [SEAL-08]): spans pair each backtick run with the next
+    unused run of equal length on its line through per-length cursors that
+    only move forward; a failed `-->` search is cached, so k unclosed comment
+    openers cost one search; fence closers come from a table of the longest
+    closer-shaped line after each line, so an opener with no closer costs no
+    search, and an opener with one is searched only up to it.
+    """
+    n = len(text)
+    if n == 0:
+        return text
+    out = list(text)
+
+    def blank(a: int, b: int) -> None:
+        for i in range(a, b):
+            if out[i] != "\n" and out[i] != "\r":
+                out[i] = " "
+
+    # Line table: start offsets and bodies (no trailing \n or \r).
+    starts: "list[int]" = []
+    bodies: "list[str]" = []
+    pos = 0
+    while pos <= n:
+        nl = text.find("\n", pos)
+        end = n if nl == -1 else nl
+        starts.append(pos)
+        body = text[pos:end]
+        bodies.append(body[:-1] if body.endswith("\r") else body)
+        if nl == -1:
+            break
+        pos = nl + 1
+    nlines = len(starts)
+
+    def line_end(i: int) -> int:
+        nxt = starts[i + 1] - 1 if i + 1 < nlines else n
+        return nxt
+
+    # Longest closer-shaped line strictly after each line, per character.
+    after_bt = [0] * nlines
+    after_tl = [0] * nlines
+    best_bt = best_tl = 0
+    for i in range(nlines - 1, -1, -1):
+        after_bt[i], after_tl[i] = best_bt, best_tl
+        c = _fence_closer(bodies[i])
+        if c is not None:
+            if c[0] == "`":
+                best_bt = max(best_bt, c[1])
+            else:
+                best_tl = max(best_tl, c[1])
+
+    no_comment_close_from = n + 1  # a failed `-->` search from p caches p
+
+    line = 0
+    col = 0  # offset within the current line where scanning resumes
+    while line < nlines:
+        lstart = starts[line]
+        body = bodies[line]
+        if col == 0:
+            op = _fence_opener(body)
+            if op is not None:
+                char, length = op
+                limit = after_bt[line] if char == "`" else after_tl[line]
+                close = -1
+                if limit >= length:
+                    for j in range(line + 1, nlines):
+                        c = _fence_closer(bodies[j])
+                        if c is not None and c[0] == char and c[1] >= length:
+                            close = j
+                            break
+                if close != -1:
+                    blank(lstart, line_end(close))
+                    line = close + 1
+                    col = 0
+                    continue
+                if mask_unclosed:
+                    blank(lstart, n)
+                    break
+                # Fail-safe: the opener masks nothing; scan the line as text.
+        # Inline scan of `body` from `col`: backtick runs and `<!--`.
+        runs: "list[tuple[int, int]]" = []
+        k = 0
+        blen = len(body)
+        while True:
+            k = body.find("`", k)
+            if k == -1:
+                break
+            e = k
+            while e < blen and body[e] == "`":
+                e += 1
+            runs.append((k, e - k))
+            k = e
+        by_len: "dict[int, list[int]]" = {}
+        for idx, (_, rl) in enumerate(runs):
+            by_len.setdefault(rl, []).append(idx)
+        cursor: "dict[int, int]" = {}
+        ri = 0
+        p = col
+        jumped = False
+        while True:
+            while ri < len(runs) and runs[ri][0] < p:
+                ri += 1
+            next_run = runs[ri][0] if ri < len(runs) else blen
+            next_cmt = -1
+            if html_comments:
+                q = body.find("<!--", p)
+                if q != -1 and lstart + q < no_comment_close_from:
+                    next_cmt = q
+                elif q != -1:
+                    # Known unclosed: every later opener is unclosed too.
+                    next_cmt = -1
+            if next_cmt != -1 and next_cmt < next_run:
+                a = lstart + next_cmt
+                close_at = text.find("-->", a + 4)
+                if close_at == -1:
+                    no_comment_close_from = a
+                    if mask_unclosed:
+                        blank(a, n)
+                        return "".join(out)
+                    p = next_cmt + 4
+                    continue
+                b = close_at + 3
+                blank(a, b)
+                # Resume after the comment, possibly on a later line.
+                if b > lstart + blen:
+                    nl_line = line
+                    while nl_line + 1 < nlines and starts[nl_line + 1] <= b:
+                        nl_line += 1
+                    line = nl_line
+                    col = b - starts[line]
+                    jumped = True
+                    break
+                p = next_cmt + (b - a)
+                continue
+            if ri >= len(runs):
+                break
+            rstart, rl = runs[ri]
+            lst = by_len[rl]
+            c = cursor.get(rl, 0)
+            while c < len(lst) and lst[c] <= ri:
+                c += 1
+            cursor[rl] = c
+            if c < len(lst):
+                closer_idx = lst[c]
+                cstart, _ = runs[closer_idx]
+                if spans:
+                    blank(lstart + rstart, lstart + cstart + rl)
+                p = cstart + rl
+                ri = closer_idx + 1
+                cursor[rl] = c + 1
+            else:
+                p = rstart + rl
+                ri += 1
+        if jumped:
+            # Landing exactly at a line start re-enables the fence check there.
+            if col > len(bodies[line]) and line + 1 < nlines:
+                line += 1
+                col = 0
+            continue
+        line += 1
+        col = 0
+    return "".join(out)
+
+
+# ---------------------------------------------------------------------------
+# Task-line grammar and [CFC-N] occurrences (Set 4 C1, AD2; I2–I5)
+# ---------------------------------------------------------------------------
+
+# Design [SEAL-11]: a [CFC-N] tag, a task id or a range endpoint whose digit run
+# is longer than this is prose, decided by len() before any int() call, so the
+# rule does not depend on the interpreter's integer-string conversion limit.
+MAX_ID_DIGITS = 9
+
+# A task heading line, with or without the `- [ ]`/`- [x]`/`- [X]` box.
+# Departure from validate_spec's TASK_ENTRY_PATTERN (design [SEAL-15]): that
+# pattern's `^###\s+` lets `\s` match a newline, so a bare `###` line followed
+# by a `T3:` line read as one heading; `[ \t]+` keeps a heading on one line,
+# and the box may be followed by any run of spaces or tabs, not only one space.
+TASK_HEADING_PATTERN = re.compile(r"^###[ \t]+(?:- \[([ xX])\][ \t]+)?(T\d{1,9}):", re.MULTILINE)
+
+# A `-` list item at any indent whose box is `[ ]`, `[x]` or `[X]`. A `*` or `+`
+# item is not a checkbox bullet (AD2).
+CHECKBOX_BULLET_PATTERN = re.compile(r"^[ \t]*-[ \t]+\[([ xX])\](?:[ \t]|$)", re.MULTILINE)
+
+_SECTION_HEADING = re.compile(r"^##[ \t]")
+_BULLET_MODE_EXCLUDED = re.compile(
+    r"^##[ \t]+(?:Open Questions|Success Criteria|Approval|Panel Review)[ \t]*$"
+)
+_PANEL_REVIEW_HEADING = re.compile(r"^##[ \t]+Panel Review[ \t]*$")
+
+
+@dataclass(frozen=True)
+class TaskLine:
+    """DM1. A task heading line or a checkbox bullet task line."""
+
+    lineno: int
+    kind: str  # "heading" | "bullet"
+    task_id: Optional[str]
+    checked: Optional[bool]
+    text: str
+
+
+@dataclass(frozen=True)
+class CfcTagOccurrence:
+    """DM2. One `[CFC-N]` tag outside code, comments and `## Panel Review`."""
+
+    number: int
+    lineno: int
+    on_task_line: bool
+    line: str
+    task_id: Optional[str]
+
+
+def _task_mask_lines(text: str) -> "list[str]":
+    """C1's mask for the task-line readers: fences and HTML comments,
+    fail-safe, with inline spans masked too."""
+    return mask_code(text, html_comments=True, mask_unclosed=False).split("\n")
+
+
+def _scan_task_lines(masked: "list[str]") -> "list[TaskLine]":
+    has_heading = any(TASK_HEADING_PATTERN.match(line) for line in masked)
+    out: "list[TaskLine]" = []
+    if has_heading:
+        current: "Optional[str]" = None
+        for i, line in enumerate(masked):
+            m = TASK_HEADING_PATTERN.match(line)
+            if m:
+                current = m.group(2)
+                box = m.group(1)
+                out.append(TaskLine(i + 1, "heading", current,
+                                    None if box is None else box in "xX", line))
+                continue
+            if _SECTION_HEADING.match(line):
+                current = None
+                continue
+            if current is not None:
+                b = CHECKBOX_BULLET_PATTERN.match(line)
+                if b:
+                    out.append(TaskLine(i + 1, "bullet", current, b.group(1) in "xX", line))
+        return out
+    excluded = False
+    for i, line in enumerate(masked):
+        if _SECTION_HEADING.match(line):
+            excluded = bool(_BULLET_MODE_EXCLUDED.match(line))
+            continue
+        if excluded:
+            continue
+        b = CHECKBOX_BULLET_PATTERN.match(line)
+        if b:
+            out.append(TaskLine(i + 1, "bullet", None, b.group(1) in "xX", line))
+    return out
+
+
+def iter_task_headings(text: str) -> "list[TaskLine]":
+    """I2. Task heading lines (kind="heading") outside fenced code and HTML
+    comments, fail-safe (C1's mask-scope table), in order. Pure."""
+    return [t for t in _scan_task_lines(_task_mask_lines(text)) if t.kind == "heading"]
+
+
+def iter_task_lines(text: str) -> "list[TaskLine]":
+    """I3. AD2's task lines in order: headings plus detail-block checkbox
+    bullets when any heading exists, else the bullet-form tasks. Pure."""
+    return _scan_task_lines(_task_mask_lines(text))
+
+
+def find_cfc_tag_occurrences(text: str) -> "list[CfcTagOccurrence]":
+    """I4. Every [CFC-N] outside fenced code, inline code, HTML comments and
+    ## Panel Review (read over mask_code(text, html_comments=True,
+    mask_unclosed=False)). Every tag on a line is yielded. A digit run longer
+    than MAX_ID_DIGITS is prose. Pure."""
+    raw = text.split("\n")
+    masked = _task_mask_lines(text)
+    by_line = {t.lineno: t for t in _scan_task_lines(masked)}
+    out: "list[CfcTagOccurrence]" = []
+    in_panel = False
+    for i, line in enumerate(masked):
+        if _SECTION_HEADING.match(line):
+            in_panel = bool(_PANEL_REVIEW_HEADING.match(line))
+        if in_panel:
+            continue
+        task = by_line.get(i + 1)
+        for m in CFC_TAG_PATTERN.finditer(line):
+            digits = m.group(1)
+            if len(digits) > MAX_ID_DIGITS:
+                continue
+            out.append(CfcTagOccurrence(
+                number=int(digits), lineno=i + 1, on_task_line=task is not None,
+                line=raw[i].rstrip("\r"), task_id=task.task_id if task else None,
+            ))
+    return out
+
+
+def task_line_cfc_tags(text: str) -> "list[int]":
+    """I5. CFC numbers of the I4 occurrences with on_task_line=True. Pure."""
+    return [o.number for o in find_cfc_tag_occurrences(text) if o.on_task_line]
 
 
 # ---------------------------------------------------------------------------
