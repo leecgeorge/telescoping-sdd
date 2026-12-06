@@ -105,10 +105,13 @@ def test_template_has_decision_points_after_open_questions(rel):
 
 
 def test_no_validator_module_reads_decision_points():
+    # Set 14 AD7: only the WARN-only lint module may name the section (to skip
+    # it); no validator gates on it. The warn-only half is asserted through
+    # both validators in test_artifact_lint.py.
     modules = [*(_PLUGIN / "scripts").glob("*.py"), *_SKILLS.glob("*/scripts/*.py")]
     assert modules
-    readers = [p.name for p in modules if "Decision Points" in p.read_text(encoding="utf-8")]
-    assert readers == []
+    readers = {p.name for p in modules if "Decision Points" in p.read_text(encoding="utf-8")}
+    assert readers == {"artifact_lint.py"}
 
 
 @pytest.mark.parametrize("site", list(_SITES))
@@ -168,3 +171,101 @@ def test_r9_sentence_present_with_required_elements_and_identical():
         assert "`--terminal`" in s, tier
         found[tier] = s
     assert found["sdd"] == found["blueprint"] == R9_SENTENCE
+
+
+def test_artifact_lint_checks_are_warn_only_through_both_validators(tmp_path, monkeypatch):
+    # Set 14 AD7, the paired half of test_no_validator_module_reads_decision_points:
+    # every check artifact_lint produces is added warn_only (never a FAIL), so
+    # its `## Decision Points` skip can never gate.
+    import sys as _sys
+    _sys.path.insert(0, str(_PLUGIN / "scripts" / "tests"))
+    _sys.path.insert(0, str(_PLUGIN / "scripts"))
+    import artifact_lint
+    import blueprint_common as bc
+    from _fixtures import _load_validator
+
+    monkeypatch.setattr(artifact_lint, "ALTITUDE_SIGNALS", artifact_lint.ALTITUDE_CANDIDATES)
+    token = ("a1" * 6)
+    body = (
+        "# Doc\n\n## Goals\n\nSee `a/b.py:3`, `f(x)`, `pkg.core`, requests>=2.31 and "
+        f"`id: int` `n: str`; fixed in {token}.\n\n## Decision Points\n\n- `g(y)`\n"
+    )
+    (tmp_path / "s").mkdir()
+    (tmp_path / "b").mkdir()
+    (tmp_path / "s" / "01_spec.md").write_text(body, encoding="utf-8")
+    (tmp_path / "b" / "01_SCOPE.md").write_text(body, encoding="utf-8")
+    results = [
+        _load_validator("sdd").validate_spec(tmp_path / "s"),
+        _load_validator("blueprint").validate_scope(tmp_path / "b"),
+    ]
+    lint_checks = [
+        (name, sev) for r in results for name, sev, _d in r.checks
+        if " altitude: " in name or "SHA-shaped token" in name
+        or name.endswith(" altitude lint") or name.endswith(" SHA lint")
+    ]
+    assert any(sev == bc.Severity.WARN for _n, sev in lint_checks)
+    assert all(sev != bc.Severity.FAIL for _n, sev in lint_checks), lint_checks
+
+
+# --- Set 14 T19 (R4, R6, R7): spec and SCOPE drafters ------------------------
+
+_SPEC_ANALYSTS = {"feature-spec-analyst": "Design", "project-spec-analyst": "Architecture"}
+
+CITATION_BULLET = (
+    "- **Cite by stable name.** The artifact never references a commit SHA. Cite by a stable "
+    "name (a label, symbol, file path, PR number or release tag), never by a line number, "
+    "commit SHA or blueprint hash; a baseline that has to be pinned names a release tag or a "
+    "PR. Cite a hand-off artifact, an upstream artifact this one consumes, by its path only. "
+    "The one exception is a derived spec's validator-required `**Master contract hash:**` field."
+)
+
+
+def _reroute_para(phase: str) -> str:
+    return (
+        "**Re-routing requested mechanism.** When a brief, an initial draft brief or a fix "
+        f"brief, asks for mechanism in the body, write \"{phase} must decide X\" "
+        f"({'spec' if phase == 'Design' else 'SCOPE'}) under `## Decision Points` instead of "
+        "the requested body text, and report the re-route."
+    )
+
+
+FIGURE_PARA = (
+    "**Figures a later phase owns.** When asked to fix a size, timeout or count the "
+    "downstream artifact owns, remove the figure and point at the downstream artifact; never "
+    "correct it. A figure that is the artifact's observable commitment, such as a measurable "
+    "success criterion, stays."
+)
+ITERATION_REROUTE = (
+    "Manifest field (4) names every re-route as `re-routed: <brief item> → ## Decision Points "
+    "¶ \"<first ≤40 chars>\"`; in a fix dispatch a re-routed row is reported as "
+    "`row <k>: re-routed — <site>`, never as applied."
+)
+
+
+@pytest.mark.parametrize("stem", list(_SPEC_ANALYSTS))
+def test_spec_analysts_reroute_paragraph(stem):
+    text = (_AGENTS / f"{stem}.md").read_text(encoding="utf-8")
+    sec = _section(text, "## Altitude Rule")
+    assert sec.count("**Altitude rule.**") == 1
+    assert _reroute_para(_SPEC_ANALYSTS[stem]) in sec
+
+
+@pytest.mark.parametrize("stem", list(_SPEC_ANALYSTS))
+def test_spec_analysts_figure_paragraph(stem):
+    sec = _section((_AGENTS / f"{stem}.md").read_text(encoding="utf-8"), "## Altitude Rule")
+    assert FIGURE_PARA in sec
+
+
+@pytest.mark.parametrize("stem", list(_SPEC_ANALYSTS))
+def test_spec_analysts_iteration_names_reroutes(stem):
+    sec = _section((_AGENTS / f"{stem}.md").read_text(encoding="utf-8"), "## Iteration")
+    assert ITERATION_REROUTE in sec
+    assert "using the `Write` tool" in sec and "four-field manifest" in sec
+
+
+@pytest.mark.parametrize("stem", list(_SPEC_ANALYSTS))
+def test_spec_analysts_carry_citation_bullet(stem):
+    text = (_AGENTS / f"{stem}.md").read_text(encoding="utf-8")
+    i = text.index("### Writing & Documentation")
+    j = text.index("\n## ", i)
+    assert CITATION_BULLET in text[i:j]

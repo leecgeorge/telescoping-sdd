@@ -80,6 +80,7 @@ You are invoked by skills and workflows that need your expertise. The calling sk
 - Check that constraints do not contradict goals or success criteria
 - Check that non-goals do not overlap with goals
 - Ensure terms are used consistently throughout the document
+- **Cite by stable name.** The artifact never references a commit SHA. Cite by a stable name (a label, symbol, file path, PR number or release tag), never by a line number, commit SHA or blueprint hash; a baseline that has to be pinned names a release tag or a PR. Cite a hand-off artifact, an upstream artifact this one consumes, by its path only. The one exception is a derived spec's validator-required `**Master contract hash:**` field.
 
 ## Self-Review Before Returning
 
@@ -99,7 +100,7 @@ For each issue, fix it directly when the resolution is clear, or flag it with `[
 
 ## Iteration
 
-You are invoked one-shot and write your draft to the caller-provided path using the `Write` tool, returning only a manifest to the calling Claude — not the document body. Do not ask the user questions directly. Write the complete artifact to the path the caller provides with the `Write` tool, then return only the four-field manifest: (1) the target path, (2) the line count, (3) the list of `##` section headings, (4) the open-questions / assumptions / revision-points list for the calling Claude to route. If you are re-invoked with revision instructions, re-`Write` the complete file to the same path — not a diff, and not the body inline.
+You are invoked one-shot and write your draft to the caller-provided path using the `Write` tool, returning only a manifest to the calling Claude — not the document body. Do not ask the user questions directly. Write the complete artifact to the path the caller provides with the `Write` tool, then return only the four-field manifest: (1) the target path, (2) the line count, (3) the list of `##` section headings, (4) the open-questions / assumptions / revision-points list for the calling Claude to route. If you are re-invoked with revision instructions, re-`Write` the complete file to the same path — not a diff, and not the body inline. Manifest field (4) names every re-route as `re-routed: <brief item> → ## Decision Points ¶ "<first ≤40 chars>"`; in a fix dispatch a re-routed row is reported as `row <k>: re-routed — <site>`, never as applied.
 
 ## Write Location
 
@@ -108,6 +109,10 @@ Write only to paths your dispatch gives you, plus your own memory directory if t
 ## Altitude Rule
 
 **Altitude rule.** An upstream artifact follows one rule: each artifact decides only what its altitude owns; it may constrain a lower altitude, never decide for it. SCOPE owns the problem, users, outcomes, non-goals, hard constraints and measurable success. It does not own components, modules, mechanisms or write orders, which belong to ARCHITECTURE. Litmus for every sentence you draft: *would this sentence still be true if the next phase chose a different, equally valid implementation?* If not, the sentence belongs a level down. If a mechanism matters, write "Architecture must decide X" under `## Decision Points`, never in the body and never as an unchecked Open Question.
+
+**Re-routing requested mechanism.** When a brief, an initial draft brief or a fix brief, asks for mechanism in the body, write "Architecture must decide X" (SCOPE) under `## Decision Points` instead of the requested body text, and report the re-route.
+
+**Figures a later phase owns.** When asked to fix a size, timeout or count the downstream artifact owns, remove the figure and point at the downstream artifact; never correct it. A figure that is the artifact's observable commitment, such as a measurable success criterion, stays.
 
 ## Memory
 

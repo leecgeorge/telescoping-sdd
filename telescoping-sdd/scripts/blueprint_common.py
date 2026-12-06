@@ -18,7 +18,10 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable, List, Mapping, NamedTuple, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Tuple
+
+if TYPE_CHECKING:  # Set 14 AD1: no run-time import edge to artifact_lint
+    from artifact_lint import LintReport
 
 # arch_config is a leaf module (no blueprint_common dependency), so this import
 # is one-directional. Used by the shared _resolve_marker_root_and_key (R2.1).
@@ -316,6 +319,30 @@ def fail_key_counts(results: Iterable[ValidationResult]) -> Counter:
                 continue
             counts[name] += 1
     return counts
+
+
+# ---------------------------------------------------------------------------
+# Set 14: lint findings as WARN-only checks (I4)
+# ---------------------------------------------------------------------------
+
+_LINT_PASS_NAMES = {"altitude": "altitude lint", "sha": "SHA lint"}
+_LINT_SUPPRESSED_DETAIL = "not run: approved and unchanged since approval"
+
+
+def add_lint_checks(result: ValidationResult, report: "LintReport") -> None:
+    """I4. One `warn_only=True` check per finding; then, for each lint in
+    `report.lints_run` with no finding, one PASS check whose detail is
+    `no findings` or `not run: approved and unchanged since approval`. Never
+    adds a FAIL, so `passed`, `--approve` and `--fail-keys` are unchanged.
+    Check names are not unique keys: two SHA WARNs on one line share a name."""
+    for finding in report.findings:
+        result.add(finding.check_name, False, finding.detail, warn_only=True)
+    found = {f.lint for f in report.findings}
+    for lint in report.lints_run:
+        if lint in found:
+            continue
+        detail = _LINT_SUPPRESSED_DETAIL if report.suppressed else "no findings"
+        result.add(f"{report.filename} {_LINT_PASS_NAMES[lint]}", True, detail)
 
 
 def fail_key_lines(counts: Mapping[str, int]) -> list[str]:

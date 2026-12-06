@@ -71,6 +71,10 @@ For each issue found:
 - **Fix it directly** in design.md if the spec is clearly authoritative (e.g., a missing requirement, a naming mismatch, a boundary violation)
 - **Stop and ask the user** if the conflict is ambiguous (e.g., the spec is underspecified and the design made a reasonable but uncertain assumption, or a spec requirement may need revision based on what the design revealed)
 
+## Pre-panel validation
+
+Before the panel's first pass, run `python <script-path>/validate_spec.py specs/F<n>-<slug>/ --pre-panel design` and route its result per `references/panel-review.md` § Pre-panel validation.
+
 ## Design Panel Review
 
 After the spec-design consistency check is complete, run the design panel against `specs/F<n>-<slug>/02_design.md` following the loop described in `references/panel-review.md`.

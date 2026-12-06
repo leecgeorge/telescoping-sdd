@@ -19,6 +19,8 @@ Each form below leads with the line to copy into `tasks.md`.
 
 Recording a task as `Withdrawn` or `Blocked (environment)` is a substantive edit that re-opens upstream review, not a pure tick: re-stamp with plain `--approve tasks`, not `--approve tasks --task-tick`.
 
+**Citations.** Cite by stable name (a label, symbol, file path, PR number or release tag), never by a line number, commit SHA or blueprint hash, and never reference a commit SHA; a baseline that has to be pinned names a release tag or a PR. Cite a hand-off artifact by its path only. A derived spec's `**Master contract hash:**` field is the one exception.
+
 ---
 
 # Tasks: [Feature Name]

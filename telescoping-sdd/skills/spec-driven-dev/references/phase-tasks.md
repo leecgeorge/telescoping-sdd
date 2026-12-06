@@ -80,6 +80,10 @@ For each issue found:
 - **Fix it directly** in tasks.md if the spec and design are clearly authoritative (e.g., a missing task for an uncovered requirement, a file path mismatch, a dependency ordering that contradicts the design)
 - **Stop and ask the user** if the conflict is ambiguous (e.g., a design component that may not need its own task, or a spec requirement that could be covered by an existing task or may need a new one)
 
+## Pre-panel validation
+
+Before the panel's first pass, run `python <script-path>/validate_spec.py specs/F<n>-<slug>/ --pre-panel tasks` and route its result per `references/panel-review.md` § Pre-panel validation.
+
 ## Tasks Panel Review
 
 After the spec-design-tasks consistency check is complete, run the tasks panel against `specs/F<n>-<slug>/03_tasks.md` following the loop described in `references/panel-review.md`.

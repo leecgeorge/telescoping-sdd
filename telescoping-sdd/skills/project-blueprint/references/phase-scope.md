@@ -83,6 +83,10 @@ For each issue found:
 
 If any issues were fixed, repeat the self-review on the updated scope — fixes can introduce new issues. If a pass finds no issues, stop immediately. Do not exceed 5 review passes total.
 
+## Pre-panel validation
+
+Before the panel's first pass, run `python <script-path>/validate_blueprint.py blueprint/ --pre-panel scope` and route its result per `references/panel-review.md` § Pre-panel validation.
+
 ## Scope Panel Review
 
 After the scope self-review is complete, run the scope panel against `blueprint/01_SCOPE.md` following the loop described in `references/panel-review.md`.
@@ -90,6 +94,8 @@ After the scope self-review is complete, run the scope panel against `blueprint/
 Panelists: `telescoping-sdd:user-advocate`, `telescoping-sdd:devils-advocate`, `telescoping-sdd:pragmatist`.
 
 There are no upstream approved artifacts at this phase — pass the current SCOPE.md only. Deferred concerns from this panel can target `ARCHITECTURE.md` or `PLAN.md`.
+
+On this Phase 1 artifact every panelist dispatch carries the altitude block of `references/panel-review.md` § The Loop step 1, and the condenser dispatch carries its `**Altitude rule.**` paragraph (step 2).
 
 ## Validation and approval
 

@@ -53,6 +53,7 @@ if str(_SHARED_SCRIPTS) not in sys.path:
     sys.path.append(str(_SHARED_SCRIPTS))
 
 from blueprint_common import (  # noqa: E402
+    add_lint_checks,
     add_resolution_checks,
     approval_hash,
     BLOCKED_TASK_STATUS,
@@ -172,6 +173,9 @@ from findings_removal import (  # noqa: E402
     format_findings_removal,
     remove_artifact_findings,
 )
+from artifact_lint import lint_artifact  # noqa: E402
+from pending_review import pending_review_readout  # noqa: E402
+from pre_panel import classify_pre_panel, render_pre_panel  # noqa: E402
 from approval_records import (  # noqa: E402
     DISPLAY_ARG_MAX,
     display_arg,
@@ -2085,6 +2089,7 @@ def validate_spec(spec_dir: Path) -> ValidationResult:
     for finding in scan_for_downstream_refs(content, "spec.md", SDD_DOWNSTREAM_POLICY):
         result.add(finding.check_name, False, finding.detail, warn_only=finding.warn_only)
 
+    add_lint_checks(result, lint_artifact(content, "spec", "spec.md"))  # Set 14 R5/R8
     return result
 
 
@@ -2137,6 +2142,7 @@ def validate_design(
     for finding in scan_for_downstream_refs(content, "design.md", SDD_DOWNSTREAM_POLICY):
         result.add(finding.check_name, False, finding.detail, warn_only=finding.warn_only)
 
+    add_lint_checks(result, lint_artifact(content, "design", "design.md"))  # Set 14 R8
     return result
 
 
@@ -2349,6 +2355,7 @@ def validate_tasks(
     # contain a `[CFC-N]`-tagged task. See documentation/CFC.md.
     validate_cfc_consumer(spec_dir, content, "tasks", result)
 
+    add_lint_checks(result, lint_artifact(content, "tasks", "tasks.md"))  # Set 14 R8
     return result
 
 
@@ -3628,12 +3635,19 @@ _PHASE_LABELS = {
 }
 
 
-def _phase_results(args, spec_dir: Path, project_root: Optional[Path]):
+def _phase_results(
+    args, spec_dir: Path, project_root: Optional[Path], *, under_review: Optional[str] = None
+):
     """Run the requested phase validators and return `[(phase_key, result)]`.
 
     Phase-`all` semantics: a phase whose artifact does not exist yet is skipped.
-    Shared by the default validation run and `--fail-keys` (Unit D, I4). It does
-    NOT reconcile pending-review, so it reads and writes no marker and no lock.
+    Shared by the default validation run, `--fail-keys` (Unit D, I4) and
+    `--pre-panel` (Set 14, AD12). It does NOT reconcile pending-review, so it
+    reads and writes no marker and no lock.
+
+    With `under_review` set, only that phase and the phases before it run; the
+    phase under review runs even when its file is missing (its `<file> exists`
+    FAIL), and a missing upstream phase is skipped.
     """
     language, _source = _resolve_run_language(args, spec_dir, project_root)
     validators = {
@@ -3641,17 +3655,62 @@ def _phase_results(args, spec_dir: Path, project_root: Optional[Path]):
         "design": lambda d: validate_design(d, language),
         "tasks": lambda d: validate_tasks(d, language),
     }
+    order = list(validators)
     out = []
     for phase_key, validator in validators.items():
+        _bare = "spec.md" if phase_key == "spec" else f"{phase_key}.md"
+        if under_review is not None:
+            if order.index(phase_key) > order.index(under_review):
+                continue
+            if phase_key != under_review and not resolve_artifact(spec_dir, _bare).exists():
+                continue
+            out.append((phase_key, validator(spec_dir)))
+            continue
         if args.phase not in ("all", phase_key):
             continue
         # In "all" mode, skip phases whose files don't exist yet
-        _bare = "spec.md" if phase_key == "spec" else f"{phase_key}.md"
         expected_file = resolve_artifact(spec_dir, _bare)
         if args.phase == "all" and not expected_file.exists():
             continue
         out.append((phase_key, validator(spec_dir)))
     return out
+
+
+def _handle_pre_panel(args, spec_dir: Path, project_root: Optional[Path]) -> int:
+    """`--pre-panel <phase>` mode (Set 14, R9, AD12, I7). Validate the artifact
+    under review and the existing artifacts upstream of it, read the
+    pending-review obligations without reconciling them, class each check by
+    who resolves it and print the report with a closing `PRE-PANEL:` line.
+    Writes nothing: no reconcile, marker, lock or advisory. Exit 0 with no
+    DRAFTER item, 1 with any, 3 when a validator or the readout raises."""
+    use_json = args.output == "json"
+    phase = args.pre_panel
+    try:
+        language, language_source = _resolve_run_language(args, spec_dir, project_root)
+        results = _phase_results(args, spec_dir, project_root, under_review=phase)
+        root, spec_rel = _resolve_marker_root_and_key(spec_dir, project_root)
+        pending = pending_review_readout(
+            root,
+            spec_rel,
+            decline_cmd=f"validate_spec.py {spec_dir} --decline-pending",
+            restore_cmd=f"validate_spec.py {spec_dir} --restore-anchor",
+            running_tier="sdd",
+        )
+        bare = "spec.md" if phase == "spec" else f"{phase}.md"
+        file_name = resolve_artifact(spec_dir, bare).name
+        labels = {k: _PHASE_LABELS[k] for k, _r in results}
+        if pending.checks:
+            labels["pending-review"] = "Pending-review"
+        report = classify_pre_panel(results, pending, phase, labels, file_name)
+        text, code = render_pre_panel(report, use_json=use_json)
+    except Exception as exc:  # noqa: BLE001 — fail closed, never a traceback
+        print(f"error: --pre-panel could not validate ({exc.__class__.__name__})")
+        return 3
+    if not use_json:
+        print(f"Validating: {spec_dir}")
+        print(f"Language:   {language} (from {language_source})\n")
+    print(text)
+    return code
 
 
 def _handle_fail_keys(args, spec_dir: Path, project_root: Optional[Path]) -> int:
@@ -3934,6 +3993,15 @@ def main():
         "0; exit 3 if a validator raises. No reconcile, marker or lock.",
     )
     mode_group.add_argument(
+        "--pre-panel",
+        choices=["spec", "design", "tasks"],
+        default=None,
+        help="Read-only: before an artifact's first panel pass, validate it and "
+        "the artifacts upstream of it, class each FAIL as EXPECTED, USER or "
+        "DRAFTER, and end with a 'PRE-PANEL:' line. Exit 0 with no DRAFTER item, "
+        "1 with any, 3 if a validator raises. No reconcile, marker or lock.",
+    )
+    mode_group.add_argument(
         "--set-posture",
         choices=list(POSTURES),
         default=None,
@@ -4018,6 +4086,12 @@ def main():
     # registration, so the cruft sweep never runs and the mode writes nothing.
     if args.fail_keys:
         sys.exit(_handle_fail_keys(args, spec_dir, project_root))
+    # Set 14 (AD12): --pre-panel is read-only too, dispatched before the
+    # atexit registration so the cruft sweep never runs.
+    if args.pre_panel is not None:
+        if args.phase != "all":
+            parser.error("--pre-panel names the phase under review; do not pass --phase")
+        sys.exit(_handle_pre_panel(args, spec_dir, project_root))
 
     # Best-effort .sdd/ cruft cleanup at process exit.
     # Registered AFTER the arg-validation sys.exit(2)/parser.error guards above

@@ -79,6 +79,7 @@ You are invoked by skills and workflows that need your expertise. The calling sk
 - Verify no architectural decision violates an upstream constraint
 - Verify component interactions are consistent with component definitions
 - Verify technology choices do not conflict with each other or with the scope
+- **Cite by stable name.** The artifact never references a commit SHA. Cite by a stable name (a label, symbol, file path, PR number or release tag), never by a line number, commit SHA or blueprint hash; a baseline that has to be pinned names a release tag or a PR. Cite a hand-off artifact, an upstream artifact this one consumes, by its path only. The one exception is a derived spec's validator-required `**Master contract hash:**` field.
 
 ## Self-Review Before Returning
 

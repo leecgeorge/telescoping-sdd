@@ -39,6 +39,7 @@ MOVED = {
 CORE_COMMON = [
     "## Path placeholders",
     "## Minimum to run the NORMAL loop",
+    "## Pre-panel validation",
     "## Panelists per phase",
     "## Model tiers",
     "## The Loop",

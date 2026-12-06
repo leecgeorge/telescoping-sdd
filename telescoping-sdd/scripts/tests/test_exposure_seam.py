@@ -60,8 +60,8 @@ EXPECTED_DELIVERY_PANEL = frozenset(
     {"telescoping-sdd:delivery-manager", "telescoping-sdd:critic", "telescoping-sdd:simplifier"}
 )
 
-EXPECTED_VERSION = "2.34.0"
-CHANGELOG_FIRST_ENTRY = "## 2.34.0 — A small fix gets a smaller panel, and a small edit skips the re-review"  # em-dash U+2014, NOT a hyphen-minus
+EXPECTED_VERSION = "2.35.0"
+CHANGELOG_FIRST_ENTRY = "## 2.35.0 — Specs warn on mechanism and commit hashes, and every artifact is validated before its panel"  # em-dash U+2014, NOT a hyphen-minus
 
 
 class SectionMissingError(AssertionError):
