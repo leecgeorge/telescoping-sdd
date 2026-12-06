@@ -54,6 +54,7 @@ from approval_records import (  # noqa: E402
     positional_arg,
     strip_binding_lines,
 )
+from content_hash import has_approval, read_stored_hash, verify_content_hash  # noqa: E402
 from trajectory import (  # noqa: E402
     SEAL_ENTRY_RE,
     TRAJECTORY_KEEP_DEFAULT,
@@ -67,6 +68,7 @@ from blueprint_common import (  # noqa: E402
     DECLINE_FLAGGED_ESCAPING_MSG,
     DECLINE_FLAGGED_MALFORMED_MSG,
     DECLINE_UNSATISFIABLE_HELD_BACK_MSG,
+    EXIT_CLOSE_REFUSED,
     EXIT_DECLINE_HELD_BACK,
     HASH_BASIS_CURRENT,
     HASH_BASIS_MIGRATION_SUPPRESS_MSG,
@@ -203,9 +205,11 @@ def write_pending_review(project_root: Path, data: dict) -> None:
     here lives, under that lock, for the whole write — so `sweep_sdd_cruft` can
     treat a successful non-blocking lock acquire as proof that no
     write_pending_review() is in flight and every `*.tmp` is genuinely abandoned.
-    Currently held by all four callers (upsert_pending_entry,
+    Held by every caller: upsert_pending_entry,
     clear_pending_entries_for_prefix, reconcile_pending_review,
-    restore_anchor_for_prefix). A future direct caller that omits the lock would
+    restore_anchor_for_prefix, partition_decline_clear (and so
+    decline_pending_scoped), close_not_significant and reopen_not_significant.
+    A future direct caller that omits the lock would
     silently reopen the concurrent-writer `*.tmp` race. (Enforced by docstring,
     not a runtime assert: test_write_pending_review_atomic calls this directly,
     without the lock, to exercise atomicity.)
@@ -232,21 +236,39 @@ def upsert_pending_entry(
     hash_val: str,
     stamped_at: str,
     stamped_at_pass: int,
+    *,
+    prior_hash: Optional[str] = None,
 ) -> None:
     """Add/replace one pending entry without disturbing others. [T1; I5]
 
     Reads strict=True so a corrupt SHARED marker is never clobbered (refusing to
     reset other features' obligations to {}). The read→write is held under the
     cross-process marker lock so a concurrent op can't lose this entry (R3.4).
+
+    Set 8 (DM8, SEAL-02): ``prior_hash``, the Content-Hash the re-stamp
+    replaced, is written onto the entry as 16 lowercase hex when it is a valid
+    16-hex value; any other value writes no ``prior_hash`` key. Every other
+    top-level key of the marker (the ``closed`` map included) round-trips.
     """
     with _marker_lock(project_root):
         data = read_pending_review(project_root, strict=True)
-        data["pending"][doc_path_rel] = {
+        entry = {
             "hash": hash_val,
             "stamped_at": stamped_at,
             "stamped_at_pass": stamped_at_pass,
         }
+        normalised = normalise_prior_hash(prior_hash)
+        if normalised is not None:
+            entry["prior_hash"] = normalised
+        data["pending"][doc_path_rel] = entry
         write_pending_review(project_root, data)
+
+
+def normalise_prior_hash(value: object) -> Optional[str]:
+    """A valid 16-hex value lowercased, else None (Set 8 SEAL-02). Pure."""
+    if isinstance(value, str) and _is_valid_16_hex(value):
+        return value.lower()
+    return None
 
 
 # ----- R9 obligation lifecycle: unconditional preserve (AD11) --------------
@@ -305,6 +327,7 @@ def _preserve_obligation_closing_condition(
         open_entry["hash"],
         now_iso_utc(),
         open_entry.get("stamped_at_pass", 0),
+        prior_hash=open_entry.get("prior_hash"),
     )
 
 
@@ -501,6 +524,7 @@ def _restamp_or_suppress_locked(
             content_hash,
             now_iso_utc(),
             anchor,
+            prior_hash=stored_hash,
         )
         print(REAPPROVAL_REMINDER)
         # R4/AD7: reversed-order ("review-then-approve") WARN — additive-only, this
@@ -726,7 +750,8 @@ def clear_pending_entries_for_prefix(project_root: Path, prefix: str) -> list[st
 
     Pure string prefix-matching (no path resolution — needs no AD12 guard).
     `startswith(prefix + '/')` avoids prefix-bleed (feat-a vs feat-a-extra).
-    Returns removed keys; deletes the marker file when `pending` becomes empty.
+    Returns removed keys; deletes the marker file when `pending` becomes empty
+    and there is no `closed` record (Set 8 SD10).
     Reads strict=True (refuse to clobber a corrupt marker). Read→write held under
     the cross-process marker lock (R3.4).
     """
@@ -736,7 +761,7 @@ def clear_pending_entries_for_prefix(project_root: Path, prefix: str) -> list[st
         removed = [k for k in list(pending) if _prefix_in_scope(k, prefix)]
         for k in removed:
             del pending[k]
-        if not pending:
+        if not pending and not data.get("closed"):
             path = _marker_path(project_root)
             if path.exists():
                 path.unlink()
@@ -1454,10 +1479,12 @@ def _persist_or_unlink_marker(project_root: Path, data: dict) -> None:
 
     The shared tail of every read-modify-clear marker op (reconcile / restore),
     so the "unlink when the last obligation clears" invariant lives in ONE place.
-    Callers invoke it only after they actually changed `data`.
+    Callers invoke it only after they actually changed `data`. Set 8 (SD10):
+    the file is unlinked only when both `pending` and `closed` are empty, so a
+    not-significant close record outlives the obligations around it.
     """
     root = Path(project_root)
-    if not data["pending"]:
+    if not data["pending"] and not data.get("closed"):
         mpath = _marker_path(root)
         if mpath.exists():
             mpath.unlink()
@@ -1598,6 +1625,334 @@ def restore_anchor_for_prefix(project_root: Path, path_prefix: str) -> list[str]
         return restored
 
 
+# ----- Set 8 R9: the recorded not-significant close (SD10, DM5, DM6, SI6) -----
+
+CLOSE_REFUSAL_REASONS = (
+    "not-approved", "stale-hash", "obligation-predates-restamp", "held-back",
+)
+CLOSE_KIND_NOT_SIGNIFICANT = "not-significant"
+
+
+@dataclass(frozen=True)
+class CloseResult:
+    """DM6. Exactly one of: `closed` (the record written), `refusal` (one of
+    CLOSE_REFUSAL_REASONS; nothing written) or `nothing_open` (no obligation to
+    close; nothing written)."""
+
+    closed: Optional[dict] = None
+    refusal: Optional[str] = None
+    nothing_open: bool = False
+
+
+def _closed_map_strict(data: dict) -> dict:
+    """The marker's `closed` map for a WRITER: absent -> a new empty dict set on
+    `data`; present but not an object -> MarkerCorruptError (fail closed, as the
+    strict readers do for `pending`)."""
+    closed = data.get("closed")
+    if closed is None:
+        closed = {}
+        data["closed"] = closed
+    elif not isinstance(closed, dict):
+        raise MarkerCorruptError(
+            f"{MARKER_RELPATH} has an invalid schema: 'closed' is not an object"
+        )
+    return closed
+
+
+def _artifact_approval_state(artifact_path: Path) -> "Tuple[Optional[str], Optional[str]]":
+    """(refusal, stored_hash_lower) from a FRESH read of the artifact, with the
+    checks check_approval makes: approved (box ticked in ## Approval), then the
+    stored Content-Hash verifies under the current basis. An unreadable artifact
+    reads as not approved."""
+    try:
+        content = Path(artifact_path).read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        return "not-approved", None
+    if not has_approval(content):
+        return "not-approved", None
+    stored = read_stored_hash(content)
+    if not _is_valid_16_hex(stored) or not verify_content_hash(content, stored):
+        return "stale-hash", None
+    return None, stored.lower()
+
+
+def close_not_significant(
+    project_root: Path,
+    doc_rel: str,
+    *,
+    artifact_path: Path,
+    source: str,
+    reason: str,
+) -> CloseResult:
+    """SI6: close `doc_rel`'s open obligation as not significant, with a record.
+
+    Under one `_marker_lock` hold: a strict read of the marker
+    (MarkerCorruptError propagates; a `closed` value that is not an object is
+    raised as MarkerCorruptError), then a fresh read of `artifact_path`.
+    Refuses, writing nothing, in this order: not approved -> 'not-approved';
+    hash not current -> 'stale-hash'; no `pending[doc_rel]`, or one a
+    qualifying `upstream-panel <hash8>` tag already satisfies ->
+    `nothing_open`; obligation hash != stored hash (case-insensitive) ->
+    'obligation-predates-restamp'; unsatisfiable or a matching orphaned tag ->
+    'held-back'. Otherwise removes `pending[doc_rel]`, sets `closed[doc_rel]` to
+    the DM5 record (replacing any earlier one) and writes once.
+    """
+    root = Path(project_root)
+    with _marker_lock(root):
+        data = read_pending_review(root, strict=True)
+        closed = _closed_map_strict(data)
+        refusal, stored = _artifact_approval_state(artifact_path)
+        if refusal is not None:
+            return CloseResult(refusal=refusal)
+        entry = data["pending"].get(doc_rel)
+        if not isinstance(entry, dict):
+            return CloseResult(nothing_open=True)
+        entry_hash = entry.get("hash")
+        if not isinstance(entry_hash, str) or not _is_valid_16_hex(entry_hash):
+            return CloseResult(refusal="obligation-predates-restamp")
+        content = _read_contained_doc(root, doc_rel)
+        if content is not None and _doc_has_qualifying_tag(
+            content, entry_hash[:8], _entry_anchor(entry)
+        ):
+            return CloseResult(nothing_open=True)
+        if entry_hash.lower() != stored:
+            return CloseResult(refusal="obligation-predates-restamp")
+        if _obligation_is_unsatisfiable(root, doc_rel, entry) or (
+            content is not None and _doc_has_matching_orphaned_tag(content, entry_hash[:8])
+        ):
+            return CloseResult(refusal="held-back")
+        record = {
+            "hash": stored,
+            "old_hash": normalise_prior_hash(entry.get("prior_hash")),
+            "source": source,
+            "stamped_at": entry.get("stamped_at"),
+            "stamped_at_pass": _entry_anchor(entry),
+            "closed_at": now_iso_utc(),
+            "kind": CLOSE_KIND_NOT_SIGNIFICANT,
+            "reason": reason,
+        }
+        del data["pending"][doc_rel]
+        closed[doc_rel] = record
+        write_pending_review(root, data)
+        return CloseResult(closed=dict(record))
+
+
+REOPEN_REFUSAL_REASONS = ("not-approved", "stale-hash", "superseded")
+
+
+@dataclass(frozen=True)
+class ReopenResult:
+    """DM6b. Exactly one of: `reopened` (the restored `pending` entry),
+    `refusal` (one of REOPEN_REFUSAL_REASONS; nothing written) or
+    `nothing_to_reopen` (no not-significant record for the key, or an
+    obligation already open for it; nothing written)."""
+
+    reopened: Optional[dict] = None
+    refusal: Optional[str] = None
+    nothing_to_reopen: bool = False
+
+
+def reopen_not_significant(
+    project_root: Path,
+    doc_rel: str,
+    *,
+    artifact_path: Path,
+) -> ReopenResult:
+    """SI6b: restore the obligation a not-significant close removed.
+
+    Under one `_marker_lock` hold, the same strict marker read and fresh
+    artifact checks as `close_not_significant`. Refuses, writing nothing: not
+    approved -> 'not-approved'; hash not current -> 'stale-hash'. No
+    `closed[doc_rel]` of kind 'not-significant', or `pending[doc_rel]` already
+    open -> `nothing_to_reopen`. Record hash != stored hash -> 'superseded'.
+    Otherwise sets `pending[doc_rel]` from the record (hash, stamped_at,
+    stamped_at_pass, and prior_hash when old_hash is not null), deletes the
+    record and writes once.
+    """
+    root = Path(project_root)
+    with _marker_lock(root):
+        data = read_pending_review(root, strict=True)
+        closed = _closed_map_strict(data)
+        refusal, stored = _artifact_approval_state(artifact_path)
+        if refusal is not None:
+            return ReopenResult(refusal=refusal)
+        record = closed.get(doc_rel)
+        if (
+            not isinstance(record, dict)
+            or record.get("kind") != CLOSE_KIND_NOT_SIGNIFICANT
+            or doc_rel in data["pending"]
+        ):
+            return ReopenResult(nothing_to_reopen=True)
+        rec_hash = record.get("hash")
+        if not isinstance(rec_hash, str) or rec_hash.lower() != stored:
+            return ReopenResult(refusal="superseded")
+        anchor = record.get("stamped_at_pass")
+        entry = {
+            "hash": stored,
+            "stamped_at": record.get("stamped_at"),
+            "stamped_at_pass": anchor if _is_strict_int(anchor) else 0,
+        }
+        prior = normalise_prior_hash(record.get("old_hash"))
+        if prior is not None:
+            entry["prior_hash"] = prior
+        data["pending"][doc_rel] = entry
+        del closed[doc_rel]
+        write_pending_review(root, data)
+        return ReopenResult(reopened=dict(entry))
+
+
+def _is_strict_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _close_record_is_well_formed(record: object) -> bool:
+    """SI7's per-record checks (SEAL-08): a 16-hex hash, kind
+    'not-significant', string source / reason / closed_at, an old_hash that is
+    null or a string, and an integer stamped_at_pass."""
+    if not isinstance(record, dict):
+        return False
+    h = record.get("hash")
+    if not isinstance(h, str) or not _is_valid_16_hex(h):
+        return False
+    if record.get("kind") != CLOSE_KIND_NOT_SIGNIFICANT:
+        return False
+    if not all(isinstance(record.get(f), str) for f in ("source", "reason", "closed_at")):
+        return False
+    old = record.get("old_hash")
+    if old is not None and not isinstance(old, str):
+        return False
+    return _is_strict_int(record.get("stamped_at_pass"))
+
+
+def read_not_significant_closes(
+    data: dict, path_prefix: str, *, project_root: Path
+) -> "List[Tuple[str, dict]]":
+    """SI7: `(doc_rel, record)` for each in-scope not-significant close record,
+    sorted by key. Skips a `closed` value that is not an object, any
+    containment-escaping key, any key outside `path_prefix`
+    (`_prefix_in_scope`), and any malformed record
+    (`_close_record_is_well_formed`). Pure over the marker dict apart from the
+    containment check's path resolution."""
+    closed = data.get("closed") if isinstance(data, dict) else None
+    if not isinstance(closed, dict):
+        return []
+    out = []
+    for key in sorted(k for k in closed if isinstance(k, str)):
+        if not _prefix_in_scope(key, path_prefix):
+            continue
+        if is_containment_escaping(Path(project_root), key):
+            continue
+        record = closed[key]
+        if _close_record_is_well_formed(record):
+            out.append((key, record))
+    return out
+
+
+def format_close_pass_detail(doc_rel: str, record: dict) -> str:
+    """SI8's PASS detail for one close record; every echo through display_text."""
+
+    def _dt(text: str) -> str:
+        return display_text(text, max_len=DISPLAY_ARG_MAX)
+
+    old = record.get("old_hash")
+    return (
+        f"closed as not significant: {_dt(doc_rel)} (re-stamp hash "
+        f"{_dt(record['hash'])}, replaced {_dt(old) if old is not None else 'unknown'}, "
+        f"source {_dt(record['source'])}, {_dt(record['closed_at'])}): "
+        f"{_dt(record['reason'])}"
+    )
+
+
+# ----- Set 8 SI9: the validators' close / reopen CLI, shared by both tiers -----
+
+CLOSE_SOURCES = ("user-edit", "claude-edit", "git-pull", "git-merge", "branch-switch")
+CLOSE_REASON_MAX = 200
+
+
+def close_reason_error(raw: str) -> Optional[str]:
+    """SI9's `--reason` check, or None when acceptable. In order: any line
+    boundary `str.splitlines` recognises in the RAW value is refused; then the
+    stripped value must be non-blank and at most CLOSE_REASON_MAX code points."""
+    lines = raw.splitlines()
+    if lines and lines != [raw]:   # "" splits to []: blank, checked below
+        return "--reason must be one line (it contains a line break)"
+    stripped = raw.strip()
+    if not stripped:
+        return "--reason must not be blank"
+    if len(stripped) > CLOSE_REASON_MAX:
+        return f"--reason must be at most {CLOSE_REASON_MAX} characters (got {len(stripped)})"
+    return None
+
+
+def _close_next_step(reason: str, *, validator_cmd: str, phase: str) -> str:
+    if reason in ("not-approved", "stale-hash"):
+        what = ("it is not approved" if reason == "not-approved"
+                else "its Content-Hash is not current")
+        return (f"{what}; re-stamp it with `{validator_cmd} --approve {phase}` first "
+                f"(step 2 precedes step 3).")
+    if reason == "obligation-predates-restamp":
+        return ("the open obligation covers an earlier edit: run the panel and stamp its "
+                "tag, or ask the user about `--decline-pending`.")
+    if reason == "held-back":
+        return ("the obligation is held back (unsatisfiable, or a matching orphaned "
+                f"tag): run `{validator_cmd} --restore-anchor`.")
+    if reason == "superseded":
+        return ("a later re-stamp replaced the closed edit, so step 3 judges that later "
+                "edit instead.")
+    return reason  # pragma: no cover - every reason is mapped above
+
+
+def run_close_not_significant_cli(
+    *, marker_root: Path, doc_rel: str, artifact_path: Path, phase: str,
+    source: str, reason: str, validator_cmd: str,
+) -> int:
+    """SI9's `--close-not-significant` output and exit code (0, 1 or 4)."""
+    shown = display_text(doc_rel, max_len=DISPLAY_ARG_MAX)
+    try:
+        res = close_not_significant(marker_root, doc_rel, artifact_path=artifact_path,
+                                    source=source, reason=reason)
+    except MarkerCorruptError as exc:
+        print(f"Cannot close: {exc}. The marker is corrupt; inspect or delete "
+              f".sdd/pending-review.json manually.")
+        return 1
+    if res.refusal is not None:
+        print(f"Not closed: {shown} — "
+              f"{_close_next_step(res.refusal, validator_cmd=validator_cmd, phase=phase)}")
+        return EXIT_CLOSE_REFUSED
+    if res.nothing_open:
+        print(f"No open pending-review obligation for {shown}; nothing to close.")
+        return 0
+    print(f"Closed upstream panel re-review as not significant: {shown} (re-stamp hash "
+          f"{res.closed['hash']}). Reason: {display_text(reason, max_len=DISPLAY_ARG_MAX)}")
+    return 0
+
+
+def run_reopen_not_significant_cli(
+    *, marker_root: Path, doc_rel: str, artifact_path: Path, phase: str, validator_cmd: str,
+) -> int:
+    """SI9's `--reopen-not-significant` output and exit code (0, 1 or 4)."""
+    shown = display_text(doc_rel, max_len=DISPLAY_ARG_MAX)
+    try:
+        res = reopen_not_significant(marker_root, doc_rel, artifact_path=artifact_path)
+    except MarkerCorruptError as exc:
+        print(f"Cannot reopen: {exc}. The marker is corrupt; inspect or delete "
+              f".sdd/pending-review.json manually.")
+        return 1
+    if res.refusal is not None:
+        print(f"Not reopened: {shown} — "
+              f"{_close_next_step(res.refusal, validator_cmd=validator_cmd, phase=phase)}")
+        return EXIT_CLOSE_REFUSED
+    if res.nothing_to_reopen:
+        open_now = doc_rel in read_pending_review(marker_root, strict=False)["pending"]
+        why = ("an obligation is already open" if open_now
+               else "no not-significant close recorded")
+        print(f"Nothing to reopen for {shown}: {why}.")
+        return 0
+    print(f"Reopened upstream panel re-review obligation for {shown} (hash "
+          f"{res.reopened['hash']}); run the panel and stamp its tag.")
+    return 0
+
+
 def reconcile_to_result(
     project_root: Path,
     path_prefix: str,
@@ -1681,6 +2036,14 @@ def reconcile_to_result(
                 warn_only=True,
             )
 
+    # Set 8 SI8: one PASS line per in-scope not-significant close record,
+    # emitted before the nothing-pending return (the usual state after a close).
+    marker_data = read_pending_review(project_root, strict=False)
+    for doc_rel, record in read_not_significant_closes(
+        marker_data, path_prefix, project_root=root
+    ):
+        result.add("pending-review", True, format_close_pass_detail(doc_rel, record))
+
     if not still_pending:
         return result
     for doc_rel, expected_tag in still_pending:
@@ -1743,9 +2106,11 @@ def sweep_sdd_cruft(marker_root: Path) -> None:
     unconditionally (the lock is already a no-op there; nothing to protect).
 
     INVARIANT (load-bearing for gate correctness): every caller of
-    write_pending_review() MUST hold _marker_lock. Currently verified for all four
-    callers: upsert_pending_entry, clear_pending_entries_for_prefix,
-    reconcile_pending_review, restore_anchor_for_prefix. A future direct caller
+    write_pending_review() MUST hold _marker_lock. Verified for every caller:
+    upsert_pending_entry, clear_pending_entries_for_prefix,
+    reconcile_pending_review, restore_anchor_for_prefix, partition_decline_clear
+    (and so decline_pending_scoped), close_not_significant and
+    reopen_not_significant. A future direct caller
     that violates this invariant reopens the concurrent-writer *.tmp race.
 
     Never raises. Never changes the caller's process exit code. Never touches

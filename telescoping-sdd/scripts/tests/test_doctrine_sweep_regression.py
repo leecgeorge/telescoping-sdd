@@ -93,6 +93,11 @@ _LW_OPENING_HEAD = ("The default loop — drafting subagent (≤5 self-review pa
 # The reviewed exemption list: the design's three step-1 entries plus one
 # entry per "pinned exemption in T32" row of the sweep-ownership table.
 EXEMPTIONS: list[Exemption] = [
+    # Set 8 T14: the 5-pass cap question names each choice's cost; design SI10's
+    # literal cost clause for the cap gate says "up to 3 panelists".
+    *_both("references/panel-review.md",
+           'If unresolved HIGH concerns remain after 5 passes, stop and ask the user, naming the cost of each choice: continue reviewing (another pass of up to 3 panelists; the cap counter resets, so this question does not return for 5 more passes), simplify or delete `<passage>` (one drafting dispatch, then the next pass reviews the result; the counter keeps counting, so this question returns after that pass if unresolved HIGHs remain), or move on (no further pass; each remaining HIGH stands as a known risk or, where a downstream artifact exists, is deferred to a later phase, unreviewed by another pass).',
+           "step 8 cap question; design SI10's literal cost clause for the 5-pass cap gate"),
     # Design Testing Strategy: step 1 (panel-review.md:64), kept verbatim
     # because the step-1 extracts anchor on it; the unit carries the taper
     # sentence after the bold lead.

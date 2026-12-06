@@ -52,12 +52,18 @@ if str(_SCRIPTS_DIR) not in sys.path:
 # ============================================================================
 
 INTERFACE_I1 = """Upstream panel re-review: recommended (yes)
-Reason: <one-sentence reason naming the category of change and which panelists would care — focus on the concern, mention panelists parenthetically if it adds clarity>
+Reason: <which of the four significance conditions the edit meets, in one sentence>
+Panelists: <the panelists for the upstream's phase, from panel-review.md § Panelists per phase; later passes follow the taper>
+Cost: yes — a panel loop on `<filename>` before the cascade: the first pass dispatches every panelist named above, later passes follow the taper, at most 5 passes; no — the edit cascades without a panel reading it; the open obligation then needs `--decline-pending`
 
 Run upstream panel re-review on `<filename>` before cascading? (Y/n)"""
 
 INTERFACE_I2_OPENING = "Upstream panel re-review: not recommended (no)"
 INTERFACE_I2_QUESTION = "Run upstream panel re-review on `<filename>` before cascading? (y/N)"
+# Set 8 T19 (SD7, SD8, SI10): the lean-no prompt's lines between its opening and question.
+INTERFACE_I2_REASON = 'Reason: <why none of the four conditions holds, in one sentence>'
+INTERFACE_I2_PANELISTS = "Panelists: <the panelists for the upstream's phase, from panel-review.md § Panelists per phase; later passes follow the taper>"
+INTERFACE_I2_COST = "Cost: yes — a panel loop on `<filename>` before the cascade: the first pass dispatches every panelist named above, later passes follow the taper, at most 5 passes; no — no panel; the recorded not-significant close stands, and the cascade's consistency check still runs"
 
 INTERFACE_I3 = "Upstream panel re-review: skipped — trivial edit (whitespace / punctuation / comment-only, no semantic diff)"
 INTERFACE_I3_NO_PATH = "Upstream panel re-review: skipped — user declined"
@@ -65,7 +71,7 @@ INTERFACE_I3_NO_PATH = "Upstream panel re-review: skipped — user declined"
 INTERFACE_I4_AUTO_FIXES_FRAGMENT = "re-approved after upstream panel: hash"
 INTERFACE_I4_NO_AUTO_FIXES_FRAGMENT = "upstream panel complete: no auto-fixes applied"
 
-INTERFACE_I5_A_FRAGMENT = "the upstream panel re-review was skipped on a lean-yes edit"
+INTERFACE_I5_A_FRAGMENT = "the upstream panel re-review was skipped on a significant edit"  # Set 8 T20
 INTERFACE_I5_B_FRAGMENT = "Upstream panel: converged immediately — no issues found, consistent with lean-no recommendation"
 
 C2_DEBUG_NOTE = "Upstream panel re-review: suppressed — Phase 4 task-tick carve-out active"
@@ -82,9 +88,8 @@ AD3_VOCABULARY_TOKENS = (
     "git-pull",
     "git-merge",
     "branch-switch",
-    "keystroke",
-    "non-keystroke",
-    "ambiguous",
+    # Set 8 SD11: keystroke / non-keystroke / ambiguous retired with step 3's
+    # source classification (the DEF-02 coupling).
     "top_level_entry",
     "STRICT-BAR-SIGNAL",
     "Halt and re-scope",
@@ -389,10 +394,11 @@ def test_i4_elision_manifest_present(path: Path, _name: str) -> None:
 
 
 @pytest.mark.parametrize("path,_name", BOTH_FILES)
-def test_ad1_ambiguous_source_note_present(path: Path, _name: str) -> None:
-    """AD1 ambiguous-source note verbatim text appears in both files."""
+def test_ad1_ambiguous_source_note_absent(path: Path, _name: str) -> None:
+    """Set 8 SD11: the AD1 ambiguous-source note is retired with step 3's
+    source classification; its absence is pinned."""
     content = _read(path)
-    assert AD1_AMBIGUOUS_SOURCE_NOTE in content
+    assert AD1_AMBIGUOUS_SOURCE_NOTE not in content
 
 
 def test_vocabulary_swap_complete_pb() -> None:

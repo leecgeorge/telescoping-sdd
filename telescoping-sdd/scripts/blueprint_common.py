@@ -2171,9 +2171,10 @@ STRANDED_OBLIGATION_TOKEN = "STRANDED-OBLIGATION:"
 REAPPROVAL_REMINDER = (
     "!" * 70 + "\n"
     "RE-APPROVAL REMINDER\n"
-    "Step 3 (upstream panel re-review) is REQUIRED before cascade unless the diff is visibly trivial.\n"
-    "Conservative default: lean=yes unless the diff is visibly trivial.\n"
-    "Classify the edit source per hash-and-cascade.md AD1 (claude-edit + non-trivial -> lean-yes).\n"
+    # Set 8 SD15: the significance gate replaces the AD1 source-based lean.
+    "Step 3 (upstream panel re-review) runs when the edit is significant; see hash-and-cascade.md step 3 for the four conditions.\n"
+    "Judge against those four conditions, not the edit's source; a doubtful case is significant.\n"
+    'A not-significant edit, a visibly trivial one included, closes this obligation with --close-not-significant <phase> --source <step-2 tag> --reason "<why>".\n'
     + "!" * 70
 )
 
@@ -2190,6 +2191,9 @@ EXIT_DECLINE_HELD_BACK = 3
 # --decline-pending exit code when the decline is refused outright (multi-scope,
 # other-tier, or a refused --decline-key); nothing is written (Unit C0 AD15).
 EXIT_DECLINE_REFUSED = 4
+# --close-not-significant / --reopen-not-significant exit code when refused;
+# nothing is written (Set 8 SI9). Same value: both mean "refused, nothing written".
+EXIT_CLOSE_REFUSED = EXIT_DECLINE_REFUSED
 
 DECLINE_UNSATISFIABLE_HELD_BACK_MSG = (
     "Held back {doc_rel}: NOT declined. A genuine upstream-panel re-review tag is "
@@ -2299,6 +2303,17 @@ def add_orphaned_trajectory_results(
 # ---------------------------------------------------------------------------
 from pending_review import (  # noqa: E402
     BLUEPRINT_ARTIFACT_NAMES,
+    CLOSE_REFUSAL_REASONS,
+    CloseResult,
+    close_not_significant,
+    CLOSE_SOURCES,
+    close_reason_error,
+    run_close_not_significant_cli,
+    run_reopen_not_significant_cli,
+    REOPEN_REFUSAL_REASONS,
+    ReopenResult,
+    reopen_not_significant,
+    read_not_significant_closes,
     RestampDelta,
     classify_restamp_delta,
     format_restamp_carve_out,

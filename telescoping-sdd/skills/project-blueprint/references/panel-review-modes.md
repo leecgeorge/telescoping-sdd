@@ -1,6 +1,6 @@
 # Panel Review — Modes (lightweight, panel skip, gate change requests)
 
-> **Loaded on demand.** A situational sub-reference of `panel-review.md`. Load it only when: the user opts into a single-pass review (lightweight mode) or the project's persisted posture is `vibe` (`panel-review.md` § Rigour posture), a change is mechanical enough to skip the panel (when to skip the panel), a change request arrives at the review gate (handling change requests at the review gate), or a late pass on a large artifact is being manually scoped (scoped late pass). A NORMAL panel pass never needs it — the normal loop, panelists, format contract, and Synthesizer Self-Check all live in `panel-review.md`.
+> **Loaded on demand.** A situational sub-reference of `panel-review.md`. Load it only when: the user opts into a single-pass review (lightweight mode) or the project's persisted posture is `vibe` (`panel-review.md` § Rigour posture), a change is mechanical enough to skip the panel (when to skip the panel), a change request arrives at the review gate (handling change requests at the review gate), or a pass after a loop's first is about to be dispatched, which is scoped by default (scoped late pass). Every pass after a loop's first needs this file's scoped late pass section; the rest of the normal loop, panelists, format contract, and Synthesizer Self-Check all live in `panel-review.md`.
 
 ## Lightweight Mode (single-pass panel)
 
@@ -85,7 +85,22 @@ The artifact has **not been approved yet**, so it has no content hash. This is t
 
 ## Scoped late pass (manually scoped)
 
-On a large artifact's late pass — a confirming pass, or any pass whose delta since the last one is small and known — the orchestrator MAY tell the panelists **what changed** since the last pass and **what is already settled**: naming the changed regions, and optionally naming specific facts an earlier pass established so they are not re-derived. Panelists then **self-select depth** against that scope. That self-selection is the saving; nothing here tells a panelist how much to read.
+On every pass after a loop's first, the dispatch is scoped by default, for an artifact of any size. From the previous pass's work-list rows and the drafting agent's return, the orchestrator writes a scope brief that names what changed since the previous pass and what is settled: the changed regions, and optionally specific facts an earlier pass established so they are not re-derived. Panelists then **self-select depth** against that scope. That self-selection is the saving; the brief does not say how much of the unchanged body to read.
+
+**Dispatched unscoped instead:**
+
+- the previous pass raised two or more HIGHs;
+- a loop's second pass dispatched with less than the full roster, for any reason, so pass 2 is never both tapered and scoped;
+- a STRICT-BAR pass;
+- a cross-check pass;
+- a pass the user asked to have reviewed in full;
+- after a context reset, when you hold neither the previous pass's work-list rows nor the drafting agent's return.
+
+From pass 3, a tapered pass is also scoped unless another exception applies. A pass dispatched unscoped under one of these exceptions says which one in its summary.
+
+**What the brief carries.** For each fix the previous pass applied, the brief names the new claim or rationale that fix introduced, as the likeliest place for the next findings. The brief names the `### Sealed dispositions` and `### Deferred dispositions` lists as suppression inputs to read, as every dispatch does. A clean result is an acceptable answer for a scoped pass. The brief says so.
+
+**Summary and disposal.** A scoped pass's summary ends with the line `This pass was scoped; say "full read next pass" to have the next pass reviewed in full.` A request made there is honoured on the next pass. Under the scope, a finding outside the changed regions is disposed under step 8's priced-edit rule like any other; one that belongs to a later phase is accepted with a `Defense:` that names its downstream owner, not disposed `Deferred`.
 
 A specimen of the orchestrator's message:
 

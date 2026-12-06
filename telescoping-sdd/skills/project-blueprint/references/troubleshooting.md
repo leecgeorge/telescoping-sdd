@@ -54,7 +54,7 @@ Otherwise the copies differ only cosmetically (terminology mapping, example word
 ## Panel review hits the 5-pass cap with unresolved HIGH concerns remaining
 
 - **Cause:** The panel and auto-fix loop is producing new HIGH-severity concerns every pass without converging. MEDIUM/LOW concerns alone do not trigger this — the loop exits on zero *unresolved* HIGHs — HIGHs other than those dismissed with a recorded `Defense:` — even if MEDIUM/LOW polish remains.
-- **Solution:** Ask the user to decide: continue reviewing (relaxes the cap for this phase), accept remaining HIGH concerns as known risks, or defer remaining concerns to a later phase if valid. Do not silently extend past 5 passes.
+- **Solution:** Ask the user to decide, naming each option's cost: continue reviewing (another pass of up to the full roster; the cap counter resets, so the question does not return for 5 more passes), simplify or delete the passage the HIGHs keep landing in (one drafting dispatch, then the next pass reviews the result; the counter keeps counting), or move on (no further pass; each remaining HIGH stands as a known risk or, where a downstream artifact exists, is deferred to a later phase). When no single passage stands out, omit the simplify-or-delete choice and say so. Do not silently extend past 5 passes.
 
 ## The loop exited but the last Trajectory row still shows a HIGH
 

@@ -91,6 +91,10 @@ from blueprint_common import (  # noqa: E402
     compute_content_hash,
     content_for_hashing,
     EXIT_DECLINE_REFUSED,
+    CLOSE_SOURCES,
+    close_reason_error,
+    run_close_not_significant_cli,
+    run_reopen_not_significant_cli,
     decline_pending_scoped,
     format_decline_output,
     format_decline_refusal,
@@ -3193,6 +3197,41 @@ def _handle_decline_pending(
     return code
 
 
+_CLOSE_FILE_MAP = {"spec": "spec.md", "design": "design.md", "tasks": "tasks.md"}
+
+
+def _close_target(args_phase: str, spec_dir: Path, project_root: Optional[Path]):
+    """The artifact for a close/reopen phase and its FILE-level marker key, as
+    approve_document computes it, so the key is the one `--approve` wrote."""
+    target = resolve_artifact(spec_dir, _CLOSE_FILE_MAP[args_phase])
+    root, doc_rel = _resolve_marker_root_and_key(target, project_root)
+    return target, root, doc_rel
+
+
+def _handle_close_not_significant(args, spec_dir: Path, project_root: Optional[Path]) -> int:
+    """`--close-not-significant` (Set 8 SI9): record the orchestrator's judgment
+    that a re-stamped edit owes no upstream panel re-review, closing its open
+    obligation with a record. Exit 0 (closed, or nothing open), 1 (corrupt
+    marker) or 4 (refused; nothing written)."""
+    target, root, doc_rel = _close_target(args.close_not_significant, spec_dir, project_root)
+    return run_close_not_significant_cli(
+        marker_root=root, doc_rel=doc_rel, artifact_path=target,
+        phase=args.close_not_significant, source=args.source, reason=args.reason.strip(),
+        validator_cmd=f"validate_spec.py {spec_dir}",
+    )
+
+
+def _handle_reopen_not_significant(args, spec_dir: Path, project_root: Optional[Path]) -> int:
+    """`--reopen-not-significant` (Set 8 SI9): restore the obligation a
+    not-significant close removed, so the panel's tag satisfies it. Exit 0, 1
+    or 4, as for the close."""
+    target, root, doc_rel = _close_target(args.reopen_not_significant, spec_dir, project_root)
+    return run_reopen_not_significant_cli(
+        marker_root=root, doc_rel=doc_rel, artifact_path=target,
+        phase=args.reopen_not_significant, validator_cmd=f"validate_spec.py {spec_dir}",
+    )
+
+
 def _handle_restore_anchor(spec_dir: Path, project_root: Optional[Path]) -> int:
     """`--restore-anchor` mode (audit R3.2 — extracted from main).
 
@@ -3832,6 +3871,39 @@ def main():
         "non-legacy artifact is converged or overridden.",
     )
     mode_group.add_argument(
+        "--close-not-significant",
+        choices=['spec', 'design', 'tasks'],
+        default=None,
+        metavar="{spec,design,tasks}",
+        help="Close this artifact's open upstream panel re-review obligation as not "
+        "significant, with a record: the orchestrator's judgment, at step 3 of "
+        "hash-and-cascade.md, that none of the four significance conditions holds. "
+        "Requires --source and --reason. Refused (exit 4, nothing written) unless "
+        "the artifact is approved with a current hash and the open obligation is "
+        "the one its latest re-stamp opened.",
+    )
+    mode_group.add_argument(
+        "--reopen-not-significant",
+        choices=['spec', 'design', 'tasks'],
+        default=None,
+        metavar="{spec,design,tasks}",
+        help="Restore the obligation a --close-not-significant removed (the user "
+        "asked for the re-review after all), so the panel's upstream-panel tag "
+        "satisfies it.",
+    )
+    parser.add_argument(
+        "--source",
+        choices=list(CLOSE_SOURCES),
+        default=None,
+        help="With --close-not-significant: the step-2 re-stamp note's source tag.",
+    )
+    parser.add_argument(
+        "--reason",
+        default=None,
+        help="With --close-not-significant: one factual line (at most 200 "
+        "characters) on why none of the four significance conditions holds.",
+    )
+    mode_group.add_argument(
         "--restore-anchor",
         action="store_true",
         help="Clear an UNSATISFIABLE pending-review obligation — a fresh "
@@ -3892,6 +3964,16 @@ def main():
         help="Output format (default: text)",
     )
     args = parser.parse_args()
+    # Set 8 SI9: --source and --reason belong to --close-not-significant only,
+    # and the reason is checked before anything is read.
+    if args.close_not_significant is not None:
+        if args.source is None or args.reason is None:
+            parser.error("--close-not-significant requires --source and --reason")
+        reason_error = close_reason_error(args.reason)
+        if reason_error is not None:
+            parser.error(reason_error)
+    elif args.source is not None or args.reason is not None:
+        parser.error("--source and --reason are only valid with --close-not-significant")
 
     spec_dir = args.spec_dir.resolve()
     if not spec_dir.is_dir():
@@ -3955,6 +4037,10 @@ def main():
         sys.exit(_handle_decline_pending(spec_dir, project_root, args.decline_key))
     if args.restore_anchor:
         sys.exit(_handle_restore_anchor(spec_dir, project_root))
+    if args.close_not_significant is not None:
+        sys.exit(_handle_close_not_significant(args, spec_dir, project_root))
+    if args.reopen_not_significant is not None:
+        sys.exit(_handle_reopen_not_significant(args, spec_dir, project_root))
     if args.approve:
         sys.exit(_handle_approve(args, spec_dir, project_root, marker_root=marker_root))
     if args.completion_gate:

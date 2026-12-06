@@ -28,6 +28,9 @@ FLAG_ARGV = {
     # Set 4 (AD19): the snapshot is the same placeholder, so a matrix run
     # diffs the artifact against itself (clean, exit 0).
     "--heading-diff": ["--heading-diff", "@DRAFT"],
+    # Set 8 (SD4): the pre-dispatch open-question check.
+    "--question-check": ["--question-check"],
+    "--panel-roster": ["--panel-roster", "user-advocate,devils-advocate,pragmatist"],
 }
 
 _ARCHIVE_MODES = ("--skip", "--strict-bar", "--cross-check", "--check", "--dry-run")
@@ -40,6 +43,9 @@ REFUSED_PAIRS = sorted(
        for other in ("--posture-report", "--no-notice", *_ARCHIVE_MODES)}
     | {tuple(sorted(("--heading-diff", other)))
        for other in ("--posture-report", "--no-notice", "--zone-diff", *_ARCHIVE_MODES)}
+    | {tuple(sorted(("--question-check", other)))
+       for other in ("--posture-report", "--no-notice", "--zone-diff", "--heading-diff",
+                     *_ARCHIVE_MODES)}
 )
 
 # Flag sets refused on their own: --no-notice needs --posture-report,
@@ -57,12 +63,16 @@ IGNORED_PAIRS = [
     ("--zone-diff", "--posture"),
     ("--heading-diff", "--terminal"),
     ("--heading-diff", "--posture"),
+    ("--question-check", "--terminal"),
+    ("--question-check", "--posture"),
+    ("--question-check", "--panel-roster"),
 ]
 
 # The read-only modes, and the extra flags a mode-alone run takes in tests so
 # it has no side effect (the notice sentinel).
-MODES = ("--posture-report", "--zone-diff", "--heading-diff")
-QUIET = {"--posture-report": ["--no-notice"], "--zone-diff": [], "--heading-diff": []}
+MODES = ("--posture-report", "--zone-diff", "--heading-diff", "--question-check")
+QUIET = {"--posture-report": ["--no-notice"], "--zone-diff": [], "--heading-diff": [],
+         "--question-check": []}
 
 # Combinations that must run and exit 0.
 ALLOWED = [
