@@ -11,6 +11,7 @@ R5 (`--completion-gate`) tests are added by T4 in this same file.
 from __future__ import annotations
 
 import importlib
+import re
 import sys
 from pathlib import Path
 
@@ -78,10 +79,12 @@ def _doc(*task_blocks: str) -> str:
         "# Tasks: TDD Enforcement Demo\n\n## Summary\n\n"
         "| Task | Description | Requirement | Dependencies | Parallel | Status |\n"
         "|------|-------------|-------------|--------------|----------|--------|\n"
-        "| T1 | demo | R1 | None | No | Not Started |\n\n"
-        "## Phase 1\n\n"
     )
-    return head + "\n".join(task_blocks) + "\n"
+    # One Summary row per task heading in the blocks (Set 4 R14), each reading
+    # R1 / None as every block's fields do.
+    ids = re.findall(r"^###[ \t]+(?:- \[[ xX]\][ \t]+)?(T\d+):", "\n".join(task_blocks), re.M) or ["T1"]
+    rows = "".join(f"| {tid} | demo | R1 | None | No | Not Started |\n" for tid in ids)
+    return head + rows + "\n## Phase 1\n\n" + "\n".join(task_blocks) + "\n"
 
 
 def _check(result, name_substr: str):
@@ -351,7 +354,19 @@ def test_cross_reference_to_crossref_only_task_fails(tmp_path):
 # Migration regression — no unexpected new FAIL over the real spec corpus
 # ---------------------------------------------------------------------------
 
-_REAL_TASKS = sorted(_REPO_ROOT.glob("specs/*/03_tasks.md"))
+def _approved_file(p) -> bool:
+    return bool(re.search(r"^- \[[xX]\] Approved", p.read_text(encoding="utf-8-sig"), re.M))
+
+
+_REAL_TASKS = [p for p in sorted(_REPO_ROOT.glob("specs/*/03_tasks.md")) if _approved_file(p)]
+
+# Set 4 (T34): FAIL names a real approved tasks.md must not newly hit.
+_TASKS_SWEEP_NAMES = (
+    "tasks.md every task names test functions/methods",
+    "tasks.md R4 override requires non-empty reason",
+    "tasks.md has no unresolved open questions",
+    "tasks.md does not contain '### Deferred dispositions'",
+)
 
 
 @pytest.mark.parametrize(
@@ -364,12 +379,41 @@ def test_real_repo_specs_no_unexpected_new_fail(tasks_path):
     res = vs.validate_tasks(tasks_path.parent, language="python")
     name_hit = _check(res, "names test functions/methods")
     assert name_hit is not None
-    assert name_hit[0] != "FAIL", (
-        f"{tasks_path.parent.name}: code-touching task declared no test: {name_hit[1]}"
-    )
-    bad_override = _check(res, "R4 override requires non-empty reason")
-    if bad_override is not None:
-        assert bad_override[0] != "FAIL", f"{tasks_path.parent.name}: {bad_override[1]}"
+    fails = [(name, detail) for name, sev, detail in res.checks
+             if str(getattr(sev, "value", sev)) == "FAIL"
+             and (name in _TASKS_SWEEP_NAMES
+                  or (name.startswith("tasks.md carries [CFC-") and name.endswith("enforcement task")))]
+    assert fails == [], f"{tasks_path.parent.name}: {fails}"
+
+
+# Set 4 (T34, design [SEAL-07]): approved specs and designs, and every blueprint
+# artifact, through the shared resolution check. The item-12 spec is R8's listed
+# tightening: two unchecked `(Design)`-qualified questions it now counts.
+_UPSTREAM = (
+    [p for p in sorted(list(_REPO_ROOT.glob("specs/*/0[0-9]_spec.md")) + list(_REPO_ROOT.glob("specs/*/0[0-9]_design.md"))
+                       + list(_REPO_ROOT.glob("specs/*/spec.md")) + list(_REPO_ROOT.glob("specs/*/design.md")))
+     if _approved_file(p)]
+    + sorted(_REPO_ROOT.glob("blueprint/*.md"))
+)
+_EXPECTED_UPSTREAM_FAILS = {
+    ("specs/item-12-spec-verbosity-reduction/01_spec.md", "has no unresolved open questions"),
+}
+
+
+@pytest.mark.parametrize(
+    "path", _UPSTREAM or [None],
+    ids=[str(p.relative_to(_REPO_ROOT)) for p in _UPSTREAM] or ["no-corpus"],
+)
+def test_real_repo_upstream_artifacts_no_unresolved_question_or_tbd_fail(path):
+    if path is None:
+        pytest.skip(_SPECS_ABSENT_REASON)
+    rel = path.relative_to(_REPO_ROOT).as_posix()
+    res = vs.ValidationResult()
+    vs.validate_resolved(path.read_text(encoding="utf-8-sig"), path.name, res)
+    for suffix in ("has no unresolved open questions", "has no [TBD] decisions"):
+        row = [c for c in res.checks if c[0] == f"{path.name} {suffix}"][0]
+        failed = str(getattr(row[1], "value", row[1])) == "FAIL"
+        assert failed == ((rel, suffix) in _EXPECTED_UPSTREAM_FAILS), (rel, suffix, row[2])
 
 
 # ---------------------------------------------------------------------------

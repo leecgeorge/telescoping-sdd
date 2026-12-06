@@ -2,6 +2,23 @@
 
 Use this template when creating `tasks.md` for a Python project after an approved design.
 
+## Written forms
+
+Each form below leads with the line to copy into `tasks.md`.
+
+**CFC enforcement task.** `### - [ ] T3: Add the ArchUnit rule [CFC-1]` — put the `[CFC-N]` tag at the end of the task heading line; a checkbox bullet in the task's detail block also counts. A tag in the Description, the summary table, a code span, a fenced block or an HTML comment binds nothing, and the validator warns about it.
+
+**Requirement.** `- **Requirement:** owner-directed (owner decision 2026-11-20)` — for work the owner directed outside any requirement; the reference in parentheses is required. When the task also serves requirements, the R-list comes first in the field: `- **Requirement:** R1, owner-directed (follow-up to R3)`.
+
+**Dependencies.** `- **Dependencies:** None` or `- **Dependencies:** T1, T2, T3` — a bare list: `None`, or task identifiers separated by commas, and nothing else. Values such as `None (first task)` or `T1–T3` fail it; put qualifiers in `**Description:**`.
+
+**Task status.** The Summary-table Status decides a task's state, so the `tasks.md task heading checkbox agrees with its Status` WARN is expected between ticking a heading and updating its Status. It clears once the two agree. Convention: tick the heading when its Status is `Done` or `Withdrawn`; leave it unticked while the Status is `Not Started`, `In Progress` or `Blocked (environment)`.
+
+- Withdrawn: Status `Withdrawn`, and one line in the task's detail block, `- **Withdrawn:** superseded by T7 after the design change`. A withdrawn task is exempt from the per-task field checks. `Withdrawn` replaces `Skipped`.
+- Blocked by its environment: Status `Blocked (environment)`, and one line in the task's detail block, `- **Blocked (environment):** owner: platform team; re-evaluate when: the GPU runner is provisioned; capability tested: CUDA kernel build`. The completion gate lists it, and the feature is not shipped until the task is `Done` or `Withdrawn`.
+
+Recording a task as `Withdrawn` or `Blocked (environment)` is a substantive edit that re-opens upstream review, not a pure tick: re-stamp with plain `--approve tasks`, not `--approve tasks --task-tick`.
+
 ---
 
 # Tasks: [Feature Name]
@@ -86,6 +103,7 @@ Use this template when creating `tasks.md` for a Python project after an approve
   - Read: `src/[module].py` — [context needed]
   - Modify: `src/[module].py`
 - **Dependencies:** T2, T3
+- **Parallel:** No
 - **Acceptance Criteria:**
   - GIVEN [precondition]
     WHEN [action]
@@ -119,13 +137,19 @@ Use this template when creating `tasks.md` for a Python project after an approve
 
 > All questions must be resolved before proceeding to implementation.
 
+<!-- - [>] Q2: Which cache backend? — handed on to design.md
+     A question handed on to a later feature (F<n>) or another artifact is written as
+     above, "handed on to <destination>": it is not answered, and it does not block.
+     A resolved question is ticked, with its resolution:
+     - [x] Q1: [Question] — Resolution: [answer] -->
+
 - [ ] Q1: [Task breakdown or ordering question]
   - **Resolution:** [To be filled when answered]
 
 ## Panel Review
 
 
-<!-- Terminal Phase: must NOT contain a ### Deferred dispositions sub-section. archive_pass.py rejects --terminal archives with Deferred rows; validate_blueprint.py hard-fails for PLAN.md specifically. -->
+<!-- Terminal Phase: must NOT contain a ### Deferred dispositions sub-section. archive_pass.py rejects --terminal archives with Deferred rows; validate_spec.py fails it in tasks.md, as validate_blueprint.py does for PLAN.md. -->
 <!-- Populated by the skill across panel-review passes. archive_pass.py manages
      Trajectory and Sealed dispositions automatically; the synthesizer populates
      Latest pass detail per pass.

@@ -93,18 +93,19 @@ Marking a feature **Done**: (a) flip its milestone checkbox here, `- [ ] F<n>` -
 `- [x] F<n>` — that flip IS "Done."
 
 (b) Mark Done only once the feature's downstream SDD cycle has **shipped**: its
-`specs/F<n>-*/` spec/design/tasks are all approved AND every task box in tasks.md
-is ticked AND tasks.md's `## Approval` hash matches its content (the
+`specs/F<n>-*/` spec/design/tasks are all approved AND every task is closed (each
+task's Summary Status decides: `Done` or `Withdrawn` closed, `Blocked (environment)`
+open) AND tasks.md's `## Approval` hash matches its content (the
 `is_shipped` / `classify_spec` condition). That classifier is NOT CLI-exposed, so
 **no single command confirms it** — confirm with two channels:
   - Machine (partial assist): `validate_spec.py specs/F<n>-*/ --phase tasks` —
     PASSED means design.md is approved/unmodified and tasks.md is structurally
     valid. It does NOT assert tasks.md's own approval, its hash coherence, or
-    box-completeness. (If the glob matches more than one dir, use the full path
+    that every task is closed. (If the glob matches more than one dir, use the full path
     `specs/F<n>-<slug>/`.)
   - Human read: in `specs/F<n>-*/`, confirm spec.md, design.md, AND tasks.md each
-    show `- [x] Approved`, and every task box in tasks.md reads `- [x]` (no command
-    asserts box-completeness). Residual: the machine step re-checks only design.md's
+    show `- [x] Approved`, and every task's Summary Status in tasks.md is `Done` or
+    `Withdrawn` (no command asserts that every task is closed). Residual: the machine step re-checks only design.md's
     hash coherence; spec.md's and tasks.md's own coherence are re-checked by neither
     channel (tasks.md is terminal). A substantive post-approval edit to any artifact
     is a re-review (re-run the SDD loop), never something to force by re-stamping.
@@ -145,6 +146,12 @@ checked `- [x] F<digit>` literal here.
 ## Open Questions
 
 > All questions must be resolved before proceeding to feature development.
+
+<!-- - [>] Q2: Which cache backend? — handed on to F7
+     A question handed on to a later feature (F<n>) or another artifact is written as
+     above, "handed on to <destination>": it is not answered, and it does not block.
+     A resolved question is ticked, with its resolution:
+     - [x] Q1: [Question] — Resolution: [answer] -->
 
 - [ ] Q1: [Question about feature scope, ordering, or dependencies]
   - **Resolution:** [To be filled when answered]

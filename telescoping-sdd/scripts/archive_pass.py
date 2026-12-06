@@ -161,6 +161,7 @@ from trajectory import (  # noqa: E402
     stamp_provenance,
 )
 from content_hash import compute_content_hash  # noqa: E402
+from cfc_parser import mask_code  # noqa: E402  (Set 4 AD1: a stdlib-only leaf)
 
 SEAL_PAT = SEAL_ENTRY_RE
 _split_row = split_table_row
@@ -216,6 +217,9 @@ EXIT_USER_INPUT_NEEDED = 2
 EXIT_OLD_FORMAT_OR_MISSING = 3
 # Unit D (C1): --zone-diff found a difference in the hard-fail zone.
 EXIT_ZONE_DIFFERS = 4
+# Set 4 (AD19): --heading-diff found a snapshot heading missing from the artifact.
+EXIT_HEADINGS_MISSING = 5
+_HEADING_DIFF_MAX_BYTES = 5 * 1024 * 1024  # AD19's read cap (project_registry's)
 
 SEPARATOR_PAT = re.compile(r"^\|[\s\-|:]+\|\s*$")
 
@@ -1348,6 +1352,139 @@ def zone_diff_mode(art: Path, draft_arg: str) -> int:
 
 
 # ---------------------------------------------------------------------------
+# Set 4 C8: the promotion check, --heading-diff (R16, AD19, DM9, I19)
+# ---------------------------------------------------------------------------
+
+_ATX_HEADING = re.compile(r"^ {0,3}(#{1,6})(?=[ \t]|$)(.*)$")
+_CLOSING_HASHES = re.compile(r"(?:^|[ \t]+)#+[ \t]*$")
+_TASK_BOX_PREFIX = re.compile(r"^- \[[ xX]\][ \t]*")
+
+
+@dataclass(frozen=True)
+class HeadingDiff:
+    """DM9. Missing and added heading instances as `<#s> <text>`, and each
+    file's line count."""
+
+    missing: list
+    added: list
+    snapshot_lines: int
+    artifact_lines: int
+
+
+def _heading_lines(text: str) -> tuple:
+    """(headings, line count) under AD19: `\r\n` → `\n`, split on `\n` only;
+    ATX headings outside fences and HTML comments (fail-safe); compared text
+    stripped, a closing `#` run after a space removed, then a leading task box
+    removed. Not Unicode-normalised."""
+    norm = text.replace("\r\n", "\n")
+    if not norm:
+        return [], 0
+    lines = norm.split("\n")
+    count = len(lines) - 1 if norm.endswith("\n") else len(lines)
+    masked = mask_code(norm, spans=False, html_comments=True, mask_unclosed=False).split("\n")
+    out = []
+    for raw, mline in zip(lines, masked):
+        if not _ATX_HEADING.match(mline):
+            continue
+        m = _ATX_HEADING.match(raw)
+        body = m.group(2).strip(" \t")
+        body = _CLOSING_HASHES.sub("", body).strip(" \t") if body.lstrip("#") else ""
+        body = _TASK_BOX_PREFIX.sub("", body)
+        out.append(f"{m.group(1)} {body}".rstrip(" "))
+    return out, count
+
+
+def heading_diff(snapshot: str, artifact: str) -> HeadingDiff:
+    """AD19's multiset comparison of compared heading text. Pure."""
+    snap, n = _heading_lines(snapshot)
+    art, m = _heading_lines(artifact)
+    have = Counter(art)
+    missing = []
+    for entry in snap:
+        if have[entry]:
+            have[entry] -= 1
+        else:
+            missing.append(entry)
+    had = Counter(snap)
+    added = []
+    for entry in art:
+        if had[entry]:
+            had[entry] -= 1
+        else:
+            added.append(entry)
+    return HeadingDiff(missing=missing, added=added, snapshot_lines=n, artifact_lines=m)
+
+
+def _read_guarded(path: Path) -> tuple:
+    """(text, None) or (None, reason). A non-blocking, regular-file-only read
+    (Set 5's `_read_regular_file` discipline: O_NONBLOCK, then fstat before any
+    read, so a FIFO or device is closed unread), capped at
+    `_HEADING_DIFF_MAX_BYTES`, decoded strictly as utf-8-sig with no newline
+    translation."""
+    import stat as _stat
+
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except FileNotFoundError:
+        return None, "not found"
+    except IsADirectoryError:
+        return None, "a directory"
+    except OSError as exc:
+        return None, exc.__class__.__name__
+    try:
+        st = os.fstat(fd)
+        if _stat.S_ISDIR(st.st_mode):
+            return None, "a directory"
+        if not _stat.S_ISREG(st.st_mode):
+            return None, "not a regular file"
+        chunks = []
+        total = 0
+        while total <= _HEADING_DIFF_MAX_BYTES:
+            chunk = os.read(fd, _HEADING_DIFF_MAX_BYTES + 1 - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > _HEADING_DIFF_MAX_BYTES:
+            return None, "over the 5 MiB cap"
+    except OSError as exc:
+        return None, exc.__class__.__name__
+    finally:
+        os.close(fd)
+    try:
+        return b"".join(chunks).decode("utf-8-sig"), None
+    except UnicodeDecodeError:
+        return None, "not valid UTF-8"
+
+
+def heading_diff_mode(art: Path, snapshot_arg: str) -> int:
+    """I19. `--heading-diff <snapshot>`. Read-only: opens both files for
+    reading and writes nothing. Returns 0, 5 or 3."""
+    snap_text, reason = _read_guarded(Path(snapshot_arg))
+    if reason is not None:
+        print(f"error: cannot read snapshot {_shown_arg(snapshot_arg)} ({reason})", file=sys.stderr)
+        return EXIT_OLD_FORMAT_OR_MISSING
+    art_text, reason = _read_guarded(art)
+    if reason is not None:
+        print(f"error: cannot read artifact {_shown_arg(str(art))} ({reason})", file=sys.stderr)
+        return EXIT_OLD_FORMAT_OR_MISSING
+    d = heading_diff(snap_text, art_text)
+    print(f"HEADING-DIFF: lines snapshot={d.snapshot_lines} artifact={d.artifact_lines}")
+    if d.artifact_lines < d.snapshot_lines:
+        print(f"HEADING-DIFF: WARN artifact is {d.snapshot_lines - d.artifact_lines} "
+              "lines shorter than the snapshot")
+    for entry in d.missing:
+        print(f"HEADING-DIFF: missing {display_text(entry)}")
+    for entry in d.added:
+        print(f"HEADING-DIFF: added {display_text(entry)}")
+    if d.missing:
+        print(f"HEADING-DIFF: {len(d.missing)} heading(s) missing")
+        return EXIT_HEADINGS_MISSING
+    print("HEADING-DIFF: clean")
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------------------
 # Unit D taper engine (R5: AD9, AD10, DM2-DM4, I2). Grouped under one banner so
 # a later leaf-module extraction is mechanical [SEAL-03].
 # ---------------------------------------------------------------------------
@@ -1551,18 +1688,21 @@ def format_roster_advisory(adv: RosterAdvisory) -> str:
 
 
 def _guard_posture_flags(args) -> None:
-    """C1's guard rows for the read-only modes --zone-diff and --posture-report
-    and for --no-notice: each is refused with the other mode and with --skip,
+    """C1's guard rows for the read-only modes --zone-diff, --heading-diff (Set 4
+    AD19) and --posture-report and for --no-notice: each is refused with the
+    other modes and with --skip,
     --strict-bar, --cross-check, --check and --dry-run, and --no-notice is
     refused without --posture-report. Exit 1, before the artifact-exists
     check. (tests/_flag_matrix.py generates the cases.)"""
     others = [("--zone-diff", args.zone_diff is not None),
+              ("--heading-diff", args.heading_diff is not None),
               ("--posture-report", args.posture_report), ("--no-notice", args.no_notice),
               ("--skip", args.skip), ("--strict-bar", args.strict_bar),
               ("--cross-check", args.cross_check), ("--check", args.check),
               ("--dry-run", args.dry_run)]
     zone = args.zone_diff is not None
-    for flag, on in (("--zone-diff", zone), ("--posture-report", args.posture_report),
+    for flag, on in (("--zone-diff", zone), ("--heading-diff", args.heading_diff is not None),
+                     ("--posture-report", args.posture_report),
                      ("--no-notice", args.no_notice)):
         if not on:
             continue
@@ -1638,6 +1778,12 @@ def main():
              "Prints 'ZONE-DIFF: clean' and exits 0, or prints the diff and exits 4.",
     )
     parser.add_argument(
+        "--heading-diff", metavar="SNAPSHOT", default=None,
+        help="Read-only promotion check: compare the ATX headings of SNAPSHOT and the "
+             "artifact. Prints HEADING-DIFF lines and exits 0 when no snapshot heading "
+             "is missing, 5 when any is, 3 when a file cannot be read.",
+    )
+    parser.add_argument(
         "--no-notice", action="store_true",
         help="With --posture-report only: suppress the one-time notice and do not "
              "record it as shown (for a root lookup).",
@@ -1663,6 +1809,8 @@ def main():
         sys.exit(posture_report(art, args.posture, args.no_notice))
     if args.zone_diff is not None:
         sys.exit(zone_diff_mode(art, args.zone_diff))
+    if args.heading_diff is not None:
+        sys.exit(heading_diff_mode(art, args.heading_diff))
 
     if _strip_numeric_prefix(art.name) in TERMINAL_FILENAMES and not args.terminal:
         print(

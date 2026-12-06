@@ -149,6 +149,12 @@ ruff check . && ruff format .
 
 > All questions must be resolved before proceeding to the next phase.
 
+<!-- - [>] Q2: Which cache backend? — handed on to design.md
+     A question handed on to a later feature (F<n>) or another artifact is written as
+     above, "handed on to <destination>": it is not answered, and it does not block.
+     A resolved question is ticked, with its resolution:
+     - [x] Q1: [Question] — Resolution: [answer] -->
+
 - [ ] Q1: [Question about requirements or scope]
 - [ ] Q2: [Another question]
 

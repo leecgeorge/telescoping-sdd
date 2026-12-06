@@ -24,6 +24,16 @@ from typing import Iterable, List, Mapping, NamedTuple, Optional, Sequence, Tupl
 # is one-directional. Used by the shared _resolve_marker_root_and_key (R2.1).
 from arch_config import find_project_root as arch_find_project_root
 
+# cfc_parser.py is a stdlib-only leaf (Set 4 AD1): the shared Markdown code mask
+# and task-line grammar that the Summary-table reader (I6), the shipped rule
+# (I9) and the resolution check (C3) read. One-directional edge.
+from cfc_parser import (  # noqa: E402
+    MAX_ID_DIGITS,
+    iter_task_headings,
+    iter_task_lines,
+    mask_code,
+)
+
 # trajectory.py is a leaf (imports only `re`), extracted from this module (audit
 # R3.1). Imported at the TOP and re-exported so the hashing path's
 # `_strip_trajectory_rows` and the marker path's `stamped_at_pass_from_content`
@@ -177,7 +187,9 @@ UNCHECKED_QUESTION_PATTERN = re.compile(r"^-\s*\[ \]\s*Q\d+:", re.MULTILINE)
 
 TBD_PATTERN = re.compile(r"\[TBD[^\]]*\]", re.IGNORECASE)
 
-UNRESOLVED_MARKERS = re.compile(r"\b(TODO|FIXME|XXX|HACK)\b|\?\?\?", re.IGNORECASE)
+# Case-sensitive (Set 4 AD6): only the all-upper-case keywords and a triple
+# question mark are markers; `todo`, `Todo` and `hack` are ordinary words.
+UNRESOLVED_MARKERS = re.compile(r"\b(TODO|FIXME|XXX|HACK)\b|\?\?\?")
 
 PANEL_UNRESOLVED_DISPOSITION = re.compile(
     r"\|\s*User input needed\s*\|", re.IGNORECASE
@@ -402,7 +414,9 @@ def extract_panel_section(content: str) -> str:
 # Approval-detection + shipped classification (relocated from validate_blueprint)
 # ---------------------------------------------------------------------------
 #
-# `has_approval`, `approval_hash`, `approval_hash_matches`, `all_tasks_ticked`,
+# `has_approval`, `approval_hash`, `approval_hash_matches`, `all_tasks_ticked`
+# (now an alias of Set 4's `all_tasks_closed`, which decides each task by its
+# heading and Summary-table Status; see "The shipped rule" below),
 # `read_file`, and the new `is_shipped` predicate were RELOCATED here from
 # `validate_blueprint.py` (CPD I9 "shared, not re-implemented") so that
 # `reconcile.py` — a shared script that must NOT import a skill validator — can
@@ -425,42 +439,350 @@ def extract_panel_section(content: str) -> str:
 # no longer drift (tighten one, the others follow). `test_blueprint_common`
 # asserts narrow != broad; the validator suites assert they share this object.
 
-# `## Approval` section header.
-_TASK_CHECKBOX_LINE = re.compile(r"^-\s+\[([ xX])\]\s+", re.MULTILINE)
+
+# ---------------------------------------------------------------------------
+# Task Status vocabulary and the Summary table (Set 4 C2: DM3, DM4, I6, I7)
+# ---------------------------------------------------------------------------
+
+TASK_STATUSES: Tuple[str, ...] = (
+    "Done", "Withdrawn", "Skipped", "Blocked (environment)", "Not Started", "In Progress",
+)
+CLOSED_TASK_STATUSES: frozenset = frozenset({"Done", "Withdrawn", "Skipped"})
+WITHDRAWN_TASK_STATUSES: frozenset = frozenset({"Withdrawn", "Skipped"})
+BLOCKED_TASK_STATUS = "Blocked (environment)"
+
+_STATUS_BY_KEY = {s.casefold(): s for s in TASK_STATUSES}
+_EMPHASIS_CHARS = re.compile(r"[*_`]")
+_INNER_WS = re.compile(r"\s+")
 
 
+def _normalise_cell(cell: str) -> str:
+    """AD15's normalisation: emphasis (`*`, `_`) and backticks removed,
+    surrounding whitespace stripped, inner whitespace collapsed."""
+    return _INNER_WS.sub(" ", _EMPHASIS_CHARS.sub("", cell)).strip()
 
 
+@dataclass(frozen=True)
+class StatusReading:
+    """DM4. A Summary-table Status cell as read by `read_task_status`."""
+
+    raw: str
+    canonical: Optional[str]
+    empty: bool
 
 
+def read_task_status(cell: Optional[str]) -> Optional[StatusReading]:
+    """I7. AD15's normalisation, matched case-insensitively against
+    `TASK_STATUSES`. None iff `cell` is None. Pure."""
+    if cell is None:
+        return None
+    norm = _normalise_cell(cell)
+    if not norm:
+        return StatusReading(raw=cell, canonical=None, empty=True)
+    return StatusReading(raw=cell, canonical=_STATUS_BY_KEY.get(norm.casefold()), empty=False)
 
 
+@dataclass(frozen=True)
+class SummaryRow:
+    """DM3. One Summary-table row, keyed by the first `T<n>` in its Task cell."""
+
+    task_id: str
+    requirement: Optional[str]
+    dependencies: Optional[str]
+    status: StatusReading
+    lineno: int
 
 
+@dataclass(frozen=True)
+class SummaryTable:
+    """DM3. The first qualifying Summary table: first row per task id."""
+
+    rows: Mapping[str, SummaryRow]
+    line_range: Tuple[int, int]
 
 
+_TABLE_LINE = re.compile(r"^[ \t]*\|")
+_TABLE_DELIMITER = re.compile(r"^[ \t]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$")
+_TASK_ID_IN_CELL = re.compile(r"\bT\d{1,9}\b")
 
 
-def all_tasks_ticked(tasks_content: str) -> bool:
-    """Return True if tasks.md has at least one task checkbox and every task
-    checkbox is ticked.
+def _split_row(line: str) -> List[str]:
+    r"""Cells of a pipe-table row: split on unescaped `|` (`\|` is a literal
+    pipe); a leading and a trailing pipe bound the row."""
+    body = line.strip()
+    cells: List[str] = []
+    cur: List[str] = []
+    i = 0
+    while i < len(body):
+        ch = body[i]
+        if ch == "\\" and i + 1 < len(body) and body[i + 1] == "|":
+            cur.append("|")
+            i += 2
+            continue
+        if ch == "|":
+            cells.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    cells.append("".join(cur))
+    if body.startswith("|"):
+        cells = cells[1:]
+    if body.endswith("|") and not body.endswith("\\|"):
+        cells = cells[:-1]
+    return [c.strip() for c in cells]
 
-    A narrative-only tasks.md (zero task checkboxes) returns False — it cannot
-    classify as `shipped` because there is no implementation work to make
-    immutable (the empty-set vacuous-truth case is rejected).
 
-    Scoping: counts only checkboxes BEFORE the `## Approval` heading. The
-    `## Approval` section's own `- [x] Approved ...` checkbox is the approval
-    marker, not a task, and must not contribute.
+def parse_summary_table(content: str) -> Optional[SummaryTable]:
+    r"""I6. The first table outside fenced code whose header row has a `Task`
+    and a `Status` cell: a header cell matches by equality after AD15's
+    normalisation (emphasis, backticks and surrounding whitespace removed,
+    inner whitespace collapsed, case-insensitive), so `**Status**` matches and
+    `Status (latest)` does not; a later qualifying table is not read. Cells
+    split on unescaped `|` (`\|` is a literal pipe); columns are found by
+    header text, in any order. None if absent. Pure.
+
+    The `tasks.md has summary table with status` check keeps its unanchored
+    regex and PASS condition; a file that passes it can still give None here
+    (for example a table only inside a fence), and is then read as having no
+    Summary table.
     """
-    approval_match = _APPROVAL_HEADER.search(tasks_content)
-    scan_region = (
-        tasks_content[: approval_match.start()] if approval_match else tasks_content
-    )
-    boxes = list(_TASK_CHECKBOX_LINE.finditer(scan_region))
-    if not boxes:
-        return False
-    return all(b.group(1).lower() == "x" for b in boxes)
+    raw = content.split("\n")
+    masked = mask_code(content, spans=False).split("\n")
+    i = 0
+    n = len(raw)
+    while i < n:
+        if not (_TABLE_LINE.match(masked[i]) and i + 1 < n
+                and _TABLE_DELIMITER.match(masked[i + 1]) and "-" in masked[i + 1]):
+            i += 1
+            continue
+        header = [_normalise_cell(c).casefold() for c in _split_row(raw[i])]
+        if "task" not in header or "status" not in header:
+            # Skip past this table.
+            i += 2
+            while i < n and _TABLE_LINE.match(masked[i]):
+                i += 1
+            continue
+        col = {name: header.index(name) for name in ("task", "status", "requirement", "dependencies")
+               if name in header}
+        rows: dict = {}
+        last = i + 1
+        j = i + 2
+        while j < n and _TABLE_LINE.match(masked[j]):
+            cells = _split_row(raw[j])
+            last = j
+            task_cell = cells[col["task"]] if col["task"] < len(cells) else ""
+            m = _TASK_ID_IN_CELL.search(task_cell)
+            if m and m.group(0) not in rows:
+
+                def cell(name: str) -> Optional[str]:
+                    if name not in col:
+                        return None
+                    k = col[name]
+                    return cells[k] if k < len(cells) else ""
+
+                rows[m.group(0)] = SummaryRow(
+                    task_id=m.group(0),
+                    requirement=cell("requirement"),
+                    dependencies=cell("dependencies"),
+                    status=read_task_status(cell("status") or ""),
+                    lineno=j + 1,
+                )
+            j += 1
+        return SummaryTable(rows=rows, line_range=(i + 1, last + 1))
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Identifier lists: Requirement and Dependencies values (Set 4 C2: DM5, I8, AD10)
+# ---------------------------------------------------------------------------
+
+_MAX_RANGE_SPAN = 100
+_OWNER_DIRECTED = "owner-directed"
+
+
+@dataclass(frozen=True)
+class IdSetReading:
+    """DM5. One reading of an identifier-list value (AD10)."""
+
+    ids: frozenset
+    owner_directed: bool = False
+    owner_reference: Optional[str] = None
+    has_range: bool = False
+
+
+def _paren_depths(value: str) -> List[int]:
+    """Depth before each character, with AD10 step 2's rule: an unclosed `(`
+    runs to the end, an unmatched `)` is prose (depth never goes negative)."""
+    depths: List[int] = []
+    depth = 0
+    for ch in value:
+        depths.append(depth)
+        if ch == "(":
+            depth += 1
+        elif ch == ")" and depth > 0:
+            depth -= 1
+    return depths
+
+
+def _group_after(value: str, start: int) -> Optional[Tuple[str, int]]:
+    """(text, end) of the parenthetical group opening at `value[start] == "("`,
+    depth-counted; an unclosed group runs to the end of `value`."""
+    depth = 0
+    for k in range(start, len(value)):
+        ch = value[k]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return value[start + 1:k], k + 1
+    return value[start + 1:], len(value)
+
+
+def _find_owner_directed(value: str, depths: List[int]) -> Optional[Tuple[int, str]]:
+    """AD10 step 1: (cut position, reference) of the first qualifying
+    `owner-directed` token, else None."""
+    pos = value.find(_OWNER_DIRECTED)
+    while pos != -1:
+        before = value[:pos].rstrip()
+        opens_item = before == "" or before[-1] in ",;"
+        if depths[pos] == 0 and opens_item:
+            k = pos + len(_OWNER_DIRECTED)
+            while k < len(value) and value[k] in " \t":
+                k += 1
+            if k < len(value) and value[k] == "(":
+                text, _ = _group_after(value, k)
+                if text.strip():
+                    return pos, text.strip()
+        pos = value.find(_OWNER_DIRECTED, pos + 1)
+    return None
+
+
+def _drop_groups(value: str) -> str:
+    """AD10 step 2: drop every parenthetical group (an unclosed one runs to
+    the end); an unmatched `)` is kept as prose."""
+    out: List[str] = []
+    depth = 0
+    for ch in value:
+        if ch == "(":
+            depth += 1
+        elif ch == ")" and depth > 0:
+            depth -= 1
+        elif depth == 0:
+            out.append(ch)
+    return "".join(out)
+
+
+def _read_id_list(value: str, letter: str, *, owner: bool, expand: bool) -> IdSetReading:
+    owner_directed = False
+    reference: Optional[str] = None
+    if owner:
+        found = _find_owner_directed(value, _paren_depths(value))
+        if found is not None:
+            cut, reference = found
+            owner_directed = True
+            value = value[:cut]
+    remaining = _drop_groups(value)
+    range_re = re.compile(rf"{letter}(\d+)[ \t]*[–-][ \t]*{letter}(\d+)")
+    ident_re = re.compile(rf"{letter}(\d+)")
+    ids: set = set()
+    has_range = False
+    for item in re.split(r"[,;]", remaining):
+        item = item.lstrip()
+        m = range_re.match(item)
+        if m:
+            a_s, b_s = m.group(1), m.group(2)
+            if len(a_s) > MAX_ID_DIGITS or len(b_s) > MAX_ID_DIGITS:
+                continue  # prose (design [SEAL-11])
+            has_range = True
+            if not expand:
+                continue
+            a, b = int(a_s), int(b_s)
+            if a <= b and b - a < _MAX_RANGE_SPAN:
+                ids.update(f"{letter}{k}" for k in range(a, b + 1))
+            else:
+                ids.update((f"{letter}{a}", f"{letter}{b}"))
+            continue
+        m = ident_re.match(item)
+        if m and len(m.group(1)) <= MAX_ID_DIGITS:
+            ids.add(f"{letter}{int(m.group(1))}")
+    return IdSetReading(ids=frozenset(ids), owner_directed=owner_directed,
+                        owner_reference=reference, has_range=has_range)
+
+
+def read_requirement_ids(value: str) -> IdSetReading:
+    """I8. AD10's reading of a `**Requirement:**` value: the owner-directed
+    token, parenthetical groups dropped, then each list item's opening `R<n>`
+    or `R<a>–R<b>` range (expanded when `a ≤ b` and the span is under 100). Pure."""
+    return _read_id_list(value, "R", owner=True, expand=True)
+
+
+def read_dependency_ids(value: str) -> IdSetReading:
+    """I8. AD10's shared reading of a `**Dependencies:**` value with `T` in
+    place of `R`; a range sets `has_range` and is not expanded. Pure."""
+    return _read_id_list(value, "T", owner=False, expand=False)
+
+
+# ---------------------------------------------------------------------------
+# The shipped rule: task closure by heading and Status (Set 4 C2: DM6, I9)
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class TaskClosure:
+    """DM6. One task heading's R17 verdict."""
+
+    task_id: str
+    checked: Optional[bool]
+    status: Optional[StatusReading]
+    closed: bool
+    decided_by: str  # "status" | "checkbox"
+
+
+def task_closures(tasks_content: str) -> List[TaskClosure]:
+    """I9. One closure per task id, decided by its first task heading (C1,
+    fence- and comment-aware, fail-safe): closed iff its Summary-table Status
+    is in `CLOSED_TASK_STATUSES`; with no row or an empty Status, closed iff
+    its heading is ticked; an unrecognised Status is open. Empty when the
+    file has no task heading. Pure."""
+    table = parse_summary_table(tasks_content)
+    rows = table.rows if table is not None else {}
+    out: List[TaskClosure] = []
+    seen: set = set()
+    for heading in iter_task_headings(tasks_content):
+        tid = heading.task_id
+        if tid is None or tid in seen:
+            continue
+        seen.add(tid)
+        row = rows.get(tid)
+        status = row.status if row is not None else None
+        if status is None or status.empty:
+            closed, by = heading.checked is True, "checkbox"
+        else:
+            closed, by = status.canonical in CLOSED_TASK_STATUSES, "status"
+        out.append(TaskClosure(task_id=tid, checked=heading.checked, status=status,
+                               closed=closed, decided_by=by))
+    return out
+
+
+def all_tasks_closed(tasks_content: str) -> bool:
+    """I9. R17's rule. With task headings, every task is closed
+    (`task_closures`). Without any, every task line (C1's bullet fallback:
+    checkbox bullets at any indent outside `## Open Questions`,
+    `## Success Criteria`, `## Approval` and `## Panel Review`) is ticked.
+    False when there is no task line at all (a narrative-only tasks.md has no
+    implementation work to make immutable). Pure.
+
+    `all_tasks_ticked` is the same function object."""
+    closures = task_closures(tasks_content)
+    if closures:
+        return all(c.closed for c in closures)
+    lines = iter_task_lines(tasks_content)
+    return bool(lines) and all(t.checked for t in lines)
+
+
+# The pre-Set-4 name, kept for its callers and `test_all_tasks_ticked_matrix`.
+all_tasks_ticked = all_tasks_closed
 
 
 def read_file(path: Path) -> Optional[str]:
@@ -1402,8 +1724,12 @@ def is_shipped_from_contents(
     """Content-core of `is_shipped`: the full STATE_SHIPPED condition.
 
     True IFF spec.md is approved (checkbox + matching hash) AND design.md is
-    approved AND tasks.md is approved AND every task checkbox in tasks.md is
-    ticked. A missing artifact (None) fails the corresponding clause. This is
+    approved AND tasks.md is approved AND every task is closed
+    (`all_tasks_closed`, R17): each task heading closed by its Summary-table
+    Status (`Done`, `Withdrawn` or `Skipped`), or, with no row or an empty
+    Status, by its ticked heading; a file with no task heading falls back to
+    its checkbox bullets, every one ticked. A missing artifact (None) fails
+    the corresponding clause. This is
     the exact three-artifact gate `validate_blueprint.classify_spec` reaches
     `STATE_SHIPPED` through — kept as a pure-string core so callers that
     already hold the file contents (e.g. reconcile, or the validator's own
@@ -1415,15 +1741,16 @@ def is_shipped_from_contents(
         return False
     if tasks_content is None or not approval_hash_matches(tasks_content):
         return False
-    return all_tasks_ticked(tasks_content)
+    return all_tasks_closed(tasks_content)
 
 
 def is_shipped(spec_dir: Path) -> bool:
     """Return True IFF the feature at `spec_dir` has SHIPPED.
 
     Path wrapper over `is_shipped_from_contents`: reads spec.md / design.md /
-    tasks.md from `spec_dir` and applies the full STATE_SHIPPED condition.
-    Shared so `reconcile.py` and `validate_blueprint.classify_spec` derive the
+    tasks.md from `spec_dir` and applies the full STATE_SHIPPED condition:
+    all three approved with matching hashes and every task closed by its
+    heading and Summary-table Status (R17, `all_tasks_closed`). Shared so `reconcile.py` and `validate_blueprint.classify_spec` derive the
     SAME shipped verdict from ONE definition (no drift).
     """
     return is_shipped_from_contents(
@@ -1443,20 +1770,183 @@ class UnresolvedMarker(NamedTuple):
 def scan_unresolved_markers(content: str) -> list[UnresolvedMarker]:
     """All unresolved-marker hits in content. Empty list = fully resolved.
 
-    Detects: [TBD]-style brackets, TODO/FIXME/XXX/HACK keywords, ???,
-    unchecked open questions (`- [ ] Q<N>:`), and panel rows still in the
-    'User input needed' disposition column.
+    Detects: [TBD]-style brackets and the upper-case TODO/FIXME/XXX/HACK
+    keywords and ??? outside fenced code and inline code spans (Set 4 AD6,
+    `mask_code(content)`); unchecked open questions (`find_unchecked_questions`,
+    AD7); and panel rows still in the 'User input needed' disposition column.
     """
+    masked = mask_code(content)
     hits: list[UnresolvedMarker] = []
-    for m in TBD_PATTERN.findall(content):
-        hits.append(UnresolvedMarker("tbd", m))
-    for match in UNRESOLVED_MARKERS.finditer(content):
-        hits.append(UnresolvedMarker("unresolved_general", match.group(0)))
-    for m in UNCHECKED_QUESTION_PATTERN.findall(content):
-        hits.append(UnresolvedMarker("unchecked_question", m))
+    for m in TBD_PATTERN.finditer(masked):
+        hits.append(UnresolvedMarker("tbd", content[m.start():m.end()]))
+    for m in UNRESOLVED_MARKERS.finditer(masked):
+        hits.append(UnresolvedMarker("unresolved_general", m.group(0)))
+    for _, line in find_unchecked_questions(content):
+        hits.append(UnresolvedMarker("unchecked_question", line))
     for m in PANEL_UNRESOLVED_DISPOSITION.findall(content):
         hits.append(UnresolvedMarker("user_input_needed", m))
     return hits
+
+
+# ---------------------------------------------------------------------------
+# Open questions and the handed-on form (Set 4 C3: AD7, AD8, DM8, I10)
+# ---------------------------------------------------------------------------
+
+_OPEN_QUESTIONS_HEADING = re.compile(r"^##[ \t]+Open Questions[ \t]*$")
+_SECTION_HEADING_LINE = re.compile(r"^##[ \t]")
+_UNCHECKED_ITEM = re.compile(r"^[ \t]*[-*+][ \t]+\[ \]")
+_HANDED_ON_ITEM = re.compile(r"^([ \t]*)[-*+][ \t]+\[>\][ \t]*")
+_ITEM_LABEL = re.compile(r"([A-Za-z]{0,4}\d{1,9}):")
+HANDED_ON_PHRASE = re.compile(r"handed on to", re.IGNORECASE)
+HANDED_ON_DESTINATION = re.compile(
+    r"[ \t]+`?(F\d{1,9}|(?:\d{2}_)?[A-Za-z0-9][A-Za-z0-9._-]{0,254}\.md)`?(?=[.,;)]*(?:[ \t]|$))"
+)
+HANDED_ON_EXAMPLE = "- [>] Q2: Which cache backend? — handed on to design.md"
+_FIRST_WORDS = 6
+
+
+@dataclass(frozen=True)
+class HandedOnQuestion:
+    """DM8. A `[>]` item in `## Open Questions`."""
+
+    lineno: int
+    label: Optional[str]
+    destination: Optional[str]
+    text: str
+
+
+def _open_questions_lines(masked_lines: List[str]) -> List[int]:
+    """0-based indices of the lines inside `## Open Questions`, read on the
+    masked text so a heading in a fence or comment ends nothing."""
+    out: List[int] = []
+    inside = False
+    for i, line in enumerate(masked_lines):
+        if _SECTION_HEADING_LINE.match(line):
+            inside = bool(_OPEN_QUESTIONS_HEADING.match(line))
+            continue
+        if inside:
+            out.append(i)
+    return out
+
+
+def _oq_mask(content: str) -> List[str]:
+    """C1's fail-safe fence-and-comment mask for AD7 (b) and AD8's items."""
+    return mask_code(content, spans=False, html_comments=True, mask_unclosed=False).split("\n")
+
+
+def find_unchecked_questions(content: str) -> List[Tuple[int, str]]:
+    """I10, AD7. (1-based line, line text) of each unchecked open question,
+    sorted and de-duplicated by line: (a) every `- [ ] Q<n>:` line on the
+    unmasked text, anywhere (today's rule), and (b) every unchecked checkbox
+    item, any indent and any label or none, inside `## Open Questions`,
+    outside fenced code and HTML comments (fail-safe). Pure."""
+    raw = content.split("\n")
+    found: dict = {}
+    for m in UNCHECKED_QUESTION_PATTERN.finditer(content):
+        i = content.count("\n", 0, m.start())
+        found.setdefault(i, raw[i])
+    masked = _oq_mask(content)
+    for i in _open_questions_lines(masked):
+        if _UNCHECKED_ITEM.match(masked[i]):
+            found.setdefault(i, raw[i])
+    return [(i + 1, found[i].rstrip("\r").strip()) for i in sorted(found)]
+
+
+def _indent_width(line: str) -> int:
+    return len(line[: len(line) - len(line.lstrip(" \t"))].expandtabs())
+
+
+def _item_text_after_box(line: str) -> str:
+    m = _HANDED_ON_ITEM.match(line)
+    return line[m.end():] if m else line
+
+
+def find_handed_on_questions(content: str) -> List[HandedOnQuestion]:
+    """I10, AD8. Each `[>]` item in `## Open Questions`, found over fences and
+    HTML comments masked (fail-safe); the phrase `handed on to` and its
+    destination (`F<n>` or an artifact filename, optionally backticked) are
+    read from the unmasked item block: the item line plus its more-indented
+    continuation lines. The destination's existence is not checked. Pure."""
+    raw = [line.rstrip("\r") for line in content.split("\n")]
+    masked = _oq_mask(content)
+    oq = set(_open_questions_lines(masked))
+    out: List[HandedOnQuestion] = []
+    for i in sorted(oq):
+        m = _HANDED_ON_ITEM.match(masked[i])
+        if not m:
+            continue
+        indent = len(m.group(1).expandtabs())
+        block = [raw[i]]
+        j = i + 1
+        while j < len(raw) and raw[j].strip() and _indent_width(raw[j]) > indent:
+            block.append(raw[j])
+            j += 1
+        destination: Optional[str] = None
+        for line in block:
+            for ph in HANDED_ON_PHRASE.finditer(line):
+                d = HANDED_ON_DESTINATION.match(line, ph.end())
+                if d:
+                    destination = d.group(1)
+                    break
+            if destination is not None:
+                break
+        body = _item_text_after_box(raw[i])
+        lab = _ITEM_LABEL.match(body)
+        out.append(HandedOnQuestion(lineno=i + 1, label=lab.group(1) if lab else None,
+                                    destination=destination, text=body.strip()))
+    return out
+
+
+def _handed_on_name(q: HandedOnQuestion) -> str:
+    if q.label:
+        return q.label
+    words = q.text.split()
+    return display_text(" ".join(words[:_FIRST_WORDS]), max_len=60)
+
+
+def add_resolution_checks(content: str, filename: str, result: "ValidationResult") -> None:
+    """I10. Adds, in order: `<filename> has no unresolved open questions`
+    (count from `find_unchecked_questions`), one R9 PASS or FAIL per `[>]`
+    item, the bracketed-TBD check, and the unresolved-markers check (WARN),
+    with the existing names and count/`Found:` detail shapes; `Found:` lists
+    whole matches (AD5). Pure apart from `result`."""
+    by_kind: dict = {}
+    for hit in scan_unresolved_markers(content):
+        by_kind.setdefault(hit.kind, []).append(hit.text)
+
+    unchecked = by_kind.get("unchecked_question", [])
+    result.add(
+        f"{filename} has no unresolved open questions",
+        len(unchecked) == 0,
+        f"{len(unchecked)} unchecked question(s) found" if unchecked else "",
+    )
+
+    for q in find_handed_on_questions(content):
+        name = _handed_on_name(q)
+        if q.destination is not None:
+            result.add(f"{filename} open question handed on", True,
+                       f"{name}: handed on to {q.destination}")
+        else:
+            result.add(
+                f"{filename} handed-on question names a destination", False,
+                f"{name}: a handed-on question needs a destination (F<n> or an "
+                f"artifact filename), for example: {HANDED_ON_EXAMPLE}",
+            )
+
+    tbds = by_kind.get("tbd", [])
+    result.add(
+        f"{filename} has no [TBD] decisions",
+        len(tbds) == 0,
+        f"{len(tbds)} [TBD] marker(s) found" if tbds else "",
+    )
+
+    markers = by_kind.get("unresolved_general", [])
+    result.add(
+        f"{filename} has no unresolved markers (TODO/FIXME/???)",
+        len(markers) == 0,
+        f"Found: {', '.join(markers)}" if markers else "",
+        warn_only=True,
+    )
 
 
 # ---------------------------------------------------------------------------

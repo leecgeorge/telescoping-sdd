@@ -41,8 +41,22 @@ vs = _load_validate_spec()
 import arch_config  # noqa: E402  (on sys.path once validate_spec is imported)
 from working_state_checks import GIT_SCRUB_ENV  # noqa: E402
 
+# The three shared fixtures (`gate_tree`, `run_gate`, `no_ambient_git`) live in
+# this directory's conftest.py (Set 4 T1, Decision Point 2); the plain helpers
+# they reach live in `_gate_support`, imported with this directory on sys.path.
+_TESTS_DIR = str(Path(__file__).resolve().parent)
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+from _gate_support import (  # noqa: E402
+    GATE_TIMEOUT_SECS,
+    VALIDATE_SPEC,
+    _DEFAULT_STACK,
+    _ambient_stack_cause,
+    _git_entry_cause,
+    _skip_or_fail,
+)
+
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
-VALIDATE_SPEC = SCRIPTS_DIR / "validate_spec.py"
 # tests/ -> scripts/ -> spec-driven-dev/ -> skills/ -> telescoping-sdd/ -> repo
 REPO_ROOT = Path(__file__).resolve().parents[5]
 
@@ -57,7 +71,6 @@ PATHSPEC_ENV = (
     "GIT_ICASE_PATHSPECS",
 )
 LOGGED_ENV = ("GIT_OPTIONAL_LOCKS", "GIT_DIR", "GIT_INDEX_FILE", "GIT_LITERAL_PATHSPECS")
-GATE_TIMEOUT_SECS = 60
 
 needs_git = pytest.mark.skipif(REAL_GIT is None, reason="git is not installed")
 
@@ -122,49 +135,6 @@ def _check(result, name_substr: str):
 # Ambient-stack and ambient-git guards (DEF-01, SEAL-21)
 # ---------------------------------------------------------------------------
 
-def _git_entry_cause(path: Path) -> Optional[str]:
-    """The first `.git` entry at or above `path`, with no level limit."""
-    d = Path(path).resolve()
-    while True:
-        if os.path.lexists(d / ".git"):
-            return f"a .git entry at {d / '.git'}"
-        if d.parent == d:
-            return None
-        d = d.parent
-
-
-def _ambient_stack_cause(spec_dir: Path) -> Optional[str]:
-    """Why stack resolution or the work-tree probe could see the host, or None.
-
-    Counts levels exactly as `_find_config_upwards` does: `spec_dir` itself is
-    ancestor 0 and `_MAX_WALK_UP` directories are checked in all.
-    """
-    d = Path(spec_dir).resolve()
-    for _ in range(arch_config._MAX_WALK_UP):
-        cfg = d / arch_config.CONFIG_DIRNAME / arch_config.CONFIG_FILENAME
-        if cfg.is_file():
-            return f"a stack config at {cfg}"
-        for lang in ("python", "java"):
-            profile = vs.LANGUAGE_PROFILES[lang]
-            for marker in profile["project_markers"]:
-                if (d / marker).exists():
-                    return f"a {lang} marker at {d / marker}"
-            for marker in profile["dir_markers"]:
-                if (d / marker).is_dir():
-                    return f"a {lang} marker at {d / marker}"
-        if d.parent == d:
-            break
-        d = d.parent
-    return _git_entry_cause(spec_dir)
-
-
-def _skip_or_fail(cause: str) -> None:
-    msg = f"ambient host state would change this test's result: {cause}"
-    if os.environ.get("CI"):
-        pytest.fail(msg)
-    pytest.skip(msg)
-
-
 @pytest.fixture
 def no_ambient_stack() -> Callable[[Path], None]:
     def guard(spec_dir: Path) -> None:
@@ -172,52 +142,6 @@ def no_ambient_stack() -> Callable[[Path], None]:
         if cause:
             _skip_or_fail(cause)
     return guard
-
-
-@pytest.fixture
-def no_ambient_git() -> Callable[[Path], None]:
-    def guard(path: Path) -> None:
-        cause = _git_entry_cause(path)
-        if cause:
-            _skip_or_fail(cause)
-    return guard
-
-
-# ---------------------------------------------------------------------------
-# gate_tree
-# ---------------------------------------------------------------------------
-
-_DEFAULT_STACK = "\x00python-default\x00"
-
-
-@pytest.fixture
-def gate_tree(tmp_path):
-    """Factory: build `<root>/specs/feat/` with `tasks` (text, or None for no
-    tasks.md) and `files` ({relpath: text}). `stack` defaults to a python
-    config; `stack=None` plants none (after the ambient-stack guard)."""
-
-    def build(tasks: Optional[str] = None, files: Optional[dict] = None, *,
-              stack=_DEFAULT_STACK, root: Optional[Path] = None,
-              tasks_name: str = "tasks.md"):
-        root = Path(root) if root is not None else tmp_path
-        spec_dir = root / "specs" / "feat"
-        if stack is None:
-            cause = _ambient_stack_cause(spec_dir)
-            if cause:
-                _skip_or_fail(cause)
-        spec_dir.mkdir(parents=True, exist_ok=True)
-        if tasks is not None:
-            (spec_dir / tasks_name).write_text(tasks, encoding="utf-8")
-        for rel, text in (files or {}).items():
-            p = root / rel
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(text, encoding="utf-8")
-        if stack is not None:
-            lang = "python" if stack == _DEFAULT_STACK else stack
-            arch_config.write_arch_config(root, lang, vs.LANGUAGE_PROFILES)
-        return root, spec_dir
-
-    return build
 
 
 # ---------------------------------------------------------------------------
@@ -358,35 +282,6 @@ def fake_git(monkeypatch, tmp_path_factory):
         return FakeGit(bin_dir, log_path)
 
     return make
-
-
-# ---------------------------------------------------------------------------
-# run_gate
-# ---------------------------------------------------------------------------
-
-@pytest.fixture
-def run_gate():
-    """Run validate_spec.py; returns (rc, stdout, stderr). Never hangs."""
-
-    def run(args, *, cwd=None, env=None, stdout_path=None, append=False):
-        cmd = [sys.executable, str(VALIDATE_SPEC), *[str(a) for a in args]]
-        env = dict(os.environ) if env is None else env
-        try:
-            if stdout_path is None:
-                proc = subprocess.run(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                                      capture_output=True, text=True,
-                                      timeout=GATE_TIMEOUT_SECS)
-                return proc.returncode, proc.stdout, proc.stderr
-            with open(stdout_path, "ab" if append else "wb") as out:
-                proc = subprocess.run(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                                      stdout=out, stderr=subprocess.PIPE,
-                                      timeout=GATE_TIMEOUT_SECS)
-            return (proc.returncode, Path(stdout_path).read_text(encoding="utf-8"),
-                    proc.stderr.decode("utf-8", "replace"))
-        except subprocess.TimeoutExpired:
-            pytest.fail(f"gate run exceeded {GATE_TIMEOUT_SECS}s: {' '.join(cmd)}")
-
-    return run
 
 
 # ===========================================================================
@@ -1472,8 +1367,10 @@ def test_search_runs_for_names_quoted_in_override_reason(gate_tree, no_ambient_g
     root, spec_dir = gate_tree(_doc(task))
     emitted: list = []
     res = _gate(spec_dir, root, emit=emitted.append)
-    assert emitted[0].startswith("Search root:") and emitted[1].startswith("Not searched:")
-    assert _check(res, f"{R5_EXISTS} — T1/test_x") is not None
+    # Set 4 R18 / AD14: an override declares no tests, so a name quoted only in
+    # its reason is never looked up: no search runs and no O6 line is added.
+    assert not any(line.startswith("Search root:") for line in emitted)
+    assert _check(res, f"{R5_EXISTS} — T1/test_x") is None
 
 
 @needs_git
