@@ -59,6 +59,7 @@ Usage:
     archive_pass.py <artifact-path> --phase {1,2,3} [--skip <reason>]
                     [--strict-bar] [--cross-check] [--dry-run] [--check]
                     [--panel-roster NAMES]
+    archive_pass.py <artifact-path> --phase {1,2,3} --question-check
 
 `--phase` is required. It drives phase-dependent trigger logic:
   - Phase 1: unchanged (no [upstream] route; existing Deferred-driven
@@ -94,7 +95,8 @@ the cleared rows to the `.sdd/panel-log.jsonl` sidecar (never read by the loop).
 Exit codes:
     0  success (empty Latest is a no-op unless --strict-bar/--cross-check)
     1  format violation in Latest pass detail, or conflicting mode flags
-    2  unresolved 'User input needed' concerns in Latest pass detail
+    2  unresolved 'User input needed' concerns in Latest pass detail, or
+       (--question-check) unchecked open questions in the artifact
     3  panel-review section missing or in old format
 """
 
@@ -110,7 +112,7 @@ from datetime import date
 from pathlib import Path
 from typing import Optional
 
-from approval_records import display_arg, display_text  # noqa: E402
+from approval_records import DISPLAY_ARG_MAX, display_arg, display_text  # noqa: E402
 from arch_config import (  # noqa: E402
     NOTICE_FILENAME,
     POSTURES,
@@ -124,6 +126,8 @@ from arch_config import (  # noqa: E402
 from blueprint_common import (  # noqa: E402
     ORPHANED_TRAJECTORY_TOKEN,
     find_orphaned_trajectory_rows,
+    find_unchecked_questions,
+    read_file,
     has_approval,
     read_hash_basis,
     read_stored_hash,
@@ -1501,8 +1505,9 @@ TAPER_SIZE_CLASSES_DOC = """R5's threshold table: the one home of the size class
 
 Evaluated in order; the first match wins.
   zero  — no Latest row is disposed Addressed. The next roster is 1.
-  small — no Addressed HIGH, the pass's snapshot is present, at most 12 changed
-          body lines and at most 3 Addressed rows. The next roster is 2.
+  small — the size is measured (the pass's snapshot is present), with at most
+          12 changed body lines and at most 3 Addressed rows. The next roster
+          is 2.
   large — anything else, including an unknown size. The next roster is 3.
 """
 
@@ -1511,7 +1516,8 @@ Evaluated in order; the first match wins.
 class ChangeSize:
     """AD9's inputs. `body_lines` None means unknown; `reason` is 'measured',
     'no-edit', 'snapshot-absent', 'snapshot-empty', 'no-promote' or
-    'unknown-tier'."""
+    'unknown-tier'. `addressed_high` is reported in the advisory line only;
+    it does not affect the size class (Set 8 R1)."""
 
     addressed: int
     addressed_high: int
@@ -1580,7 +1586,7 @@ def classify_change(size: ChangeSize) -> str:
     """DM3's classes (TAPER_SIZE_CLASSES_DOC), first match wins. Pure."""
     if size.addressed == 0:
         return "zero"
-    if (size.addressed_high == 0 and size.body_lines is not None
+    if (size.body_lines is not None
             and size.body_lines <= SMALL_MAX_BODY_LINES
             and size.addressed <= SMALL_MAX_ADDRESSED):
         return "small"
@@ -1595,7 +1601,7 @@ TAPER_SEAT_PRIORITY = {1: (2, 1, 3), 2: (1, 3, 2), 3: (2, 1, 3)}
 
 # DM2's reason vocabulary, in precedence order (the first that applies prints).
 ADVISORY_REASONS = (
-    "error", "high-on-tapered-pass", "high-unknown-roster", "addressed-high",
+    "error", "high-on-tapered-pass", "high-unknown-roster",
     "unknown-tier", "snapshot-absent", "snapshot-empty", "no-promote", "size",
 )
 _CLASS_ROSTER = dict(TAPER_SIZE_CLASSES)
@@ -1660,9 +1666,7 @@ def compute_roster_advisory(*, art: Path, root: Path, tier: Optional[str], phase
         reason, roster = "high-unknown-roster", 3
     else:
         roster = _CLASS_ROSTER[size_class]
-        if size.addressed_high > 0:
-            reason = "addressed-high"
-        elif size.reason in ("unknown-tier", "snapshot-absent", "snapshot-empty", "no-promote"):
+        if size.reason in ("unknown-tier", "snapshot-absent", "snapshot-empty", "no-promote"):
             reason = size.reason
         else:
             reason = "size"
@@ -1687,6 +1691,76 @@ def format_roster_advisory(adv: RosterAdvisory) -> str:
     )
 
 
+# ---------------------------------------------------------------------------
+# Set 8 R6 (SD4, SI5): the pre-dispatch open-question check
+# ---------------------------------------------------------------------------
+
+
+def question_check_mode(art: Path) -> int:
+    """SI5. `--question-check`: read-only. Prints 'OPEN-QUESTIONS: none
+    unchecked in <art>' (exit 0), or the count line and one '  line <L>:
+    <text>' line per unchecked question in file order (exit 2). A read error
+    after main()'s artifact-exists guard exits 3. Counts with
+    blueprint_common.find_unchecked_questions, the function both validators'
+    open-questions check counts with. Writes nothing."""
+    try:
+        text = read_file(art)
+    except (OSError, UnicodeDecodeError) as exc:
+        reason = "not valid UTF-8" if isinstance(exc, UnicodeDecodeError) else type(exc).__name__
+        print(f"error: cannot read {_shown_arg(str(art))}: {reason}", file=sys.stderr)
+        return EXIT_OLD_FORMAT_OR_MISSING
+    if text is None:
+        print(f"error: cannot read {_shown_arg(str(art))}: not a file", file=sys.stderr)
+        return EXIT_OLD_FORMAT_OR_MISSING
+    found = find_unchecked_questions(text)
+    shown = _shown_arg(str(art))
+    if not found:
+        print(f"OPEN-QUESTIONS: none unchecked in {shown}")
+        return EXIT_OK
+    print(f"OPEN-QUESTIONS: {len(found)} unchecked in {shown}; no panel pass may be "
+          f"dispatched until each is resolved")
+    for line_no, line in found:
+        print(f"  line {line_no}: {display_text(line, max_len=DISPLAY_ARG_MAX)}")
+    return EXIT_USER_INPUT_NEEDED
+
+
+# ---------------------------------------------------------------------------
+# Set 8 R4 (SD3, DM3, SI3): the churn advisory
+# ---------------------------------------------------------------------------
+
+CHURN_ADVISORY_PREFIX = "PANEL-CHURN-ADVISORY:"
+
+
+@dataclass(frozen=True)
+class ChurnAdvisory:
+    """DM3. `pass_n` is the pass just archived; `highs` counts every Latest row
+    whose Severity carries `[HIGH]` (the rows high_disposition_counts counts);
+    `high_regressions` those that also carry `[REGRESSION]`."""
+
+    pass_n: int
+    highs: int
+    high_regressions: int
+
+
+def compute_churn_advisory(latest_rows: list, pass_n: int) -> Optional[ChurnAdvisory]:
+    """SI3: None unless highs >= 1 and 2 * high_regressions >= highs. Pure."""
+    high = [r for r in latest_rows if "[HIGH]" in r.get("Severity", "")]
+    h = len(high)
+    reg = sum(1 for r in high if "[REGRESSION]" in r.get("Severity", ""))
+    if h >= 1 and 2 * reg >= h:
+        return ChurnAdvisory(pass_n, h, reg)
+    return None
+
+
+def format_churn_advisory(adv: ChurnAdvisory) -> str:
+    """SI3's advisory line."""
+    return (
+        f"{CHURN_ADVISORY_PREFIX} pass {adv.pass_n} highs={adv.highs} "
+        f"high-regressions={adv.high_regressions} (at least half of this pass's HIGHs "
+        f"are regressions; see panel-review.md § The Loop, Amendment loops)"
+    )
+
+
 def _guard_posture_flags(args) -> None:
     """C1's guard rows for the read-only modes --zone-diff, --heading-diff (Set 4
     AD19) and --posture-report and for --no-notice: each is refused with the
@@ -1696,12 +1770,14 @@ def _guard_posture_flags(args) -> None:
     check. (tests/_flag_matrix.py generates the cases.)"""
     others = [("--zone-diff", args.zone_diff is not None),
               ("--heading-diff", args.heading_diff is not None),
+              ("--question-check", args.question_check),
               ("--posture-report", args.posture_report), ("--no-notice", args.no_notice),
               ("--skip", args.skip), ("--strict-bar", args.strict_bar),
               ("--cross-check", args.cross_check), ("--check", args.check),
               ("--dry-run", args.dry_run)]
     zone = args.zone_diff is not None
     for flag, on in (("--zone-diff", zone), ("--heading-diff", args.heading_diff is not None),
+                     ("--question-check", args.question_check),
                      ("--posture-report", args.posture_report),
                      ("--no-notice", args.no_notice)):
         if not on:
@@ -1784,6 +1860,14 @@ def main():
              "is missing, 5 when any is, 3 when a file cannot be read.",
     )
     parser.add_argument(
+        "--question-check", action="store_true",
+        help="Read-only pre-dispatch check (Set 8 R6): list the artifact's unchecked "
+             "open questions by line. Prints OPEN-QUESTIONS lines; exits 0 when none, "
+             "2 when any (dispatch no panel pass), 3 when the artifact cannot be read. "
+             "--phase is required and unused; --terminal, --posture and --panel-roster "
+             "are ignored.",
+    )
+    parser.add_argument(
         "--no-notice", action="store_true",
         help="With --posture-report only: suppress the one-time notice and do not "
              "record it as shown (for a root lookup).",
@@ -1811,6 +1895,8 @@ def main():
         sys.exit(zone_diff_mode(art, args.zone_diff))
     if args.heading_diff is not None:
         sys.exit(heading_diff_mode(art, args.heading_diff))
+    if args.question_check:
+        sys.exit(question_check_mode(art))
 
     if _strip_numeric_prefix(art.name) in TERMINAL_FILENAMES and not args.terminal:
         print(
@@ -2337,6 +2423,20 @@ def main():
     )
     if advisory:
         print(advisory)
+
+    # Set 8 R4 (SD3): the churn advisory, after any STRICT-BAR-SIGNAL and before
+    # the roster advisory. Never under --skip (its Latest rows are unprocessed);
+    # --check exits before this point. In-memory only: no exit-code, Trajectory,
+    # panel-log or hash effect.
+    if not args.skip:
+        try:
+            churn = compute_churn_advisory(latest_rows, next_pass)
+        except Exception as exc:  # noqa: BLE001 — an advisory never fails an archive
+            print(f"warning: churn advisory not computed ({type(exc).__name__})",
+                  file=sys.stderr)
+        else:
+            if churn is not None:
+                print(format_churn_advisory(churn))
 
     # Unit D (R5, R7): the next pass's roster, on a NORMAL archive under the
     # standard posture only. Never changes the exit code.

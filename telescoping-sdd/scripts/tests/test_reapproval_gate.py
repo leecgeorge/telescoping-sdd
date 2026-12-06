@@ -163,16 +163,45 @@ def _marker_file(root):
 # ==========================================================================
 
 
+_SD15_LINES = (  # Set 8 SD15: the significance gate
+    'Step 3 (upstream panel re-review) runs when the edit is significant; see hash-and-cascade.md step 3 for the four conditions.',
+    "Judge against those four conditions, not the edit's source; a doubtful case is significant.",
+    'A not-significant edit, a visibly trivial one included, closes this obligation with --close-not-significant <phase> --source <step-2 tag> --reason "<why>".',
+)
+_RETIRED_REMINDER_PHRASES = (
+    "lean=yes",
+    "claude-edit + non-trivial -> lean-yes",
+    "REQUIRED before cascade unless the diff is visibly trivial",
+    "Classify the edit source per hash-and-cascade.md AD1",
+)
+
+
 def test_reapproval_reminder_constant_phrases():
-    for s in (
-        "RE-APPROVAL REMINDER",
-        "Step 3 (upstream panel re-review) is REQUIRED before cascade "
-        "unless the diff is visibly trivial.",
-        "lean=yes unless the diff is visibly trivial",
-        "Classify the edit source per hash-and-cascade.md AD1 "
-        "(claude-edit + non-trivial -> lean-yes).",
-    ):
-        assert s in bc.REAPPROVAL_REMINDER
+    lines = bc.REAPPROVAL_REMINDER.split("\n")
+    assert lines[0] == "!" * 70 and lines[-1] == "!" * 70
+    assert lines[1] == "RE-APPROVAL REMINDER"
+    assert tuple(lines[2:-1]) == _SD15_LINES
+
+
+def test_reapproval_reminder_drops_ad1_rule():
+    for phrase in _RETIRED_REMINDER_PHRASES:
+        assert phrase not in bc.REAPPROVAL_REMINDER
+
+
+@pytest.mark.parametrize("tier,key", [("sdd", "specs/F1-x/spec.md"), ("blueprint", "blueprint/SCOPE.md")])
+def test_approve_reminder_states_significance_gate(tmp_path, capsys, tier, key):
+    mod = _load_validate_spec() if tier == "sdd" else _load_validate_blueprint()
+    p = tmp_path / key
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(_doc(hash_val="pending", checked=False), encoding="utf-8")
+    mod.approve_document(p, project_root=tmp_path)
+    capsys.readouterr()
+    p.write_text(p.read_text() + "\nchanged body\n", encoding="utf-8")
+    mod.approve_document(p, project_root=tmp_path)
+    out = capsys.readouterr().out
+    assert _SD15_LINES[0] in out
+    for phrase in _RETIRED_REMINDER_PHRASES:
+        assert phrase not in out
 
 
 def test_read_stored_hash_hex_value():
@@ -411,8 +440,8 @@ def test_reminder_fires_on_changed_doc(tmp_path, capsys):
     vs.approve_document(p, project_root=tmp_path)
     out = capsys.readouterr().out
     assert "RE-APPROVAL REMINDER" in out
-    assert "lean=yes unless the diff is visibly trivial" in out
-    assert "Classify the edit source per hash-and-cascade.md AD1" in out
+    assert _SD15_LINES[0] in out
+    assert "Classify the edit source per hash-and-cascade.md AD1" not in out
     assert "specs/F1-x/spec.md" in bc.read_pending_review(tmp_path)["pending"]
 
 
@@ -1501,6 +1530,9 @@ def test_r10_detection_does_not_mutate_document(tmp_path):
 _UNION_TEST_NAMES = (
     # T1
     "test_reapproval_reminder_constant_phrases",
+    # Set 8 T7 (SD15)
+    "test_reapproval_reminder_drops_ad1_rule",
+    "test_approve_reminder_states_significance_gate",
     "test_read_stored_hash_hex_value",
     "test_read_stored_hash_pending",
     "test_read_stored_hash_malformed_verbatim",

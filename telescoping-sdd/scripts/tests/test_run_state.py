@@ -743,3 +743,96 @@ def test_stale_next_action_with_tick_hint_not_truncated():
                                  hash_status=rs.HashStatus.STALE, tick_hint=True))
     assert _STALE_TEXT in line and not line.endswith("…")
     assert len(line) <= rs._LINE_CAP
+
+
+# ---------------------------------------------------------------------------
+# Set 8 T6 (C6, DM7): the not-significant close notice
+# ---------------------------------------------------------------------------
+
+_CLOSE_HASH = "fedcba9876543210"
+
+
+def _close_record(hash_val=_CLOSE_HASH, **over):
+    rec = {"hash": hash_val, "old_hash": "0123456789abcdef", "source": "claude-edit",
+           "stamped_at": "2026-12-01T00:00:00Z", "stamped_at_pass": 1,
+           "closed_at": "2026-12-02T00:00:00Z", "kind": "not-significant",
+           "reason": "reworded one sentence"}
+    rec.update(over)
+    return rec
+
+
+def _closed_marker(closed, pending=None):
+    return {"schemaVersion": 1, "pending": pending or {}, "closed": closed}
+
+
+def _close_notices(state):
+    return [n for n in state.notices if n.kind == rs.NOTICE_CLOSED_NOT_SIGNIFICANT]
+
+
+def test_run_state_reports_not_significant_close_notice(tmp_path):
+    import run_state_snapshot as snap
+    spec_dir = _sdd_dir(tmp_path)
+    _write_matches_v2(spec_dir / "spec.md")
+    _write_marker(tmp_path, _closed_marker({"specs/feature/spec.md": _close_record()}))
+    snap.assert_no_stray_cruft(tmp_path)
+    before = snap.snapshot_tree(tmp_path)
+    state = _derive_sdd(spec_dir, tmp_path)
+    out = rs.format_run_state(state)
+    assert snap.snapshot_tree(tmp_path) == before
+    assert rs.NOTICE_CLOSED_NOT_SIGNIFICANT == "closed-not-significant"
+    [n] = _close_notices(state)
+    assert n == rs.Notice(
+        kind="closed-not-significant",
+        subject=f"specs/feature/spec.md @ {_CLOSE_HASH}",
+        detail=f"closed as not significant (re-stamp hash {_CLOSE_HASH})",
+        route="ask for the upstream panel re-review to run it anyway",
+    )
+    assert f"closed-not-significant: specs/feature/spec.md @ {_CLOSE_HASH}" in out
+    assert rs.NOTICE_FIELDS == ("kind", "subject", "detail", "route")
+    assert rs.OBLIGATION_FIELDS == ("kind", "detail", "next_action")
+
+
+def test_run_state_close_notice_keeps_hash_in_subject(tmp_path):
+    spec_dir = _sdd_dir(tmp_path)
+    _write_matches_v2(spec_dir / "spec.md")
+    _write_marker(tmp_path, _closed_marker({"specs/feature/spec.md": _close_record()}))
+    state = _derive_sdd(spec_dir, tmp_path)
+    [n] = _close_notices(state)
+    collapsed = rs._collapsed_notice_line(n.kind, [n])
+    assert _CLOSE_HASH in collapsed
+
+
+def test_run_state_close_with_open_obligation_reports_both(tmp_path):
+    spec_dir = _sdd_dir(tmp_path)
+    _write_matches_v2(spec_dir / "spec.md")
+    pending = _open_marker()["pending"]
+    _write_marker(tmp_path, _closed_marker({"specs/feature/spec.md": _close_record()}, pending))
+    state = _derive_sdd(spec_dir, tmp_path)
+    out = rs.format_run_state(state)
+    assert any(o.kind == rs.OBLIGATION_PENDING_REVIEW for o in state.obligations)
+    assert len(_close_notices(state)) == 1
+    assert "upstream panel re-review pending for specs/feature/spec.md" in out
+    assert "closed-not-significant" in out
+
+
+@pytest.mark.parametrize("closed", [
+    ["not", "a", "dict"],
+    {"specs/feature/spec.md": _close_record(hash_val="nothex")},
+    {"specs/feature/spec.md": _close_record(kind="other")},
+    {"specs/feature/spec.md": _close_record(source=3)},
+    {"specs/feature/spec.md": _close_record(stamped_at_pass="1")},
+    {"/abs/spec.md": _close_record()},
+    {"specs/other/spec.md": _close_record()},
+], ids=["not-dict", "bad-hash", "other-kind", "bad-source", "bad-pass", "escaping",
+        "out-of-scope"])
+def test_run_state_skips_malformed_close_record(tmp_path, closed):
+    import run_state_snapshot as snap
+    spec_dir = _sdd_dir(tmp_path)
+    _write_matches_v2(spec_dir / "spec.md")
+    _write_marker(tmp_path, _closed_marker(closed))
+    before = snap.snapshot_tree(tmp_path)
+    state = _derive_sdd(spec_dir, tmp_path)
+    rs.format_run_state(state)
+    assert _close_notices(state) == []
+    assert not any(o.kind == rs.OBLIGATION_MARKER_UNREADABLE for o in state.obligations)
+    assert snap.snapshot_tree(tmp_path) == before

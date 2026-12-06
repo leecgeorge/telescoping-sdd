@@ -87,10 +87,10 @@ The synthesizer watches `### Trajectory` for this two-part signal:
 After every NORMAL archive, `archive_pass.py` checks both trigger conditions against the last two NORMAL trajectory rows (the just-archived row plus the most recent prior NORMAL row, stepping over any intervening strict-bar / cross-check / skipped rows). When both conditions are met, the script emits a `STRICT-BAR-SIGNAL:` line on stdout summarising the HIGH delta and the phase-appropriate ratio (deferred-downstream percentage for Phase 1/2; `[detail]`-tag percentage for Phase 3). The synthesizer reads that advisory and **asks the user**, citing the same ratio:
 
 > Phase 1 or 2:
-> "Strict-bar trigger fired (HIGH delta ..., XX% deferred downstream). Switch the next pass to strict-bar mode? (yes / no)"
+> "Strict-bar trigger fired (HIGH delta ..., XX% deferred downstream). Switch the next pass to strict-bar mode? Yes: the next pass uses the strict-bar prompts, and exiting strict bar costs one extra cross-check pass, which does not count toward the cap. No: the next pass stays NORMAL, and the trigger may fire again after it. (yes / no)"
 
 > Phase 3:
-> "Strict-bar trigger fired (HIGH delta ..., XX% of disposed concerns tagged [detail]). The panel is finding real concerns but most are single-feature SDD-cycle-natural and will be caught in the relevant feature's SDD design/tasks phase. Switch the next pass to strict-bar mode? (yes / no)"
+> "Strict-bar trigger fired (HIGH delta ..., XX% of disposed concerns tagged [detail]). The panel is finding real concerns but most are single-feature SDD-cycle-natural and will be caught in the relevant feature's SDD design/tasks phase. Switch the next pass to strict-bar mode? Yes: the next pass uses the strict-bar prompts, and exiting strict bar costs one extra cross-check pass, which does not count toward the cap. No: the next pass stays NORMAL, and the trigger may fire again after it. (yes / no)"
 
 - **User says yes** — the next pass runs in STRICT-BAR mode.
 - **User says no** — the next pass stays NORMAL. If the trigger fires again on the following pass, ask again; the advisory is never silently auto-applied.
@@ -127,9 +127,9 @@ Then judge its HIGHs:
 | Mode | Pass result | Path |
 |---|---|---|
 | NORMAL | 0 unresolved HIGHs, nothing disposed `Addressed` | Exit directly (strict bar never ran, so no cross-check needed) |
-| NORMAL | unresolved HIGHs remain | At the 5-pass cap → stop at the cap gate (ask user: continue or move on). Under cap → stay NORMAL, or (trigger fired and user confirms / user requested) switch the next pass to STRICT-BAR |
+| NORMAL | unresolved HIGHs remain | At the 5-pass cap → stop at the cap gate (ask the user, with each option's cost, per `panel-review.md` § The Loop step 8: continue reviewing, simplify or delete the passage the HIGHs keep landing in, or move on; when no single passage stands out, the simplify-or-delete choice is omitted and the question says so). Under cap → stay NORMAL, or (trigger fired and user confirms / user requested) switch the next pass to STRICT-BAR |
 | STRICT-BAR | 0 unresolved HIGHs | Run the exit cross-check (above) before exiting |
-| STRICT-BAR | unresolved HIGHs remain | At the 5-pass cap → stop at the cap gate (ask user: continue or move on). Under cap → dispose the strict HIGHs and stay STRICT-BAR |
+| STRICT-BAR | unresolved HIGHs remain | At the 5-pass cap → stop at the cap gate (ask the user, with each option's cost, per `panel-review.md` § The Loop step 8: continue reviewing, simplify or delete the passage the HIGHs keep landing in, or move on; when no single passage stands out, the simplify-or-delete choice is omitted and the question says so). Under cap → dispose the strict HIGHs and stay STRICT-BAR |
 
 ### Cap accounting
 
@@ -146,6 +146,7 @@ Then judge its HIGHs:
 | Cross-check kickback STRICT-BAR → NORMAL (filter over-fired) | No |
 | Halt-and-rescope confirmed by user (phase restarts) | Yes — fresh Trajectory, fresh counter |
 | User confirms "continue" at the 5-pass cap gate | Yes — cost already accepted; don't re-ask every pass |
+| User chooses "simplify or delete" at the 5-pass cap gate | No — the simplification is routed as a substantive change through the phase's drafting agent; the counter keeps counting, so the cap question returns after the next pass if unresolved HIGHs remain |
 | User chooses "move on" / accepts remaining HIGHs at the 5-pass cap gate | N/A — the loop exits |
 
 Because cross-check passes still get a `Pass` number from `archive_pass.py`, the synthesizer counts against the cap by reading Trajectory Notes — count every row *except* those whose Notes contain `cross-check pass`.

@@ -685,10 +685,11 @@ def test_addressed_without_snapshot_is_large_snapshot_absent(tmp_path):
     assert (cs.body_lines, cs.reason, cls) == (None, "snapshot-absent", "large")
 
 
-def test_addressed_high_forces_large(tmp_path):
+def test_addressed_high_zero_lines_is_small(tmp_path):
+    # Set 8 R1: an Addressed HIGH no longer forces large; size alone decides.
     art = _taper_fixture(tmp_path)
     cs, cls = _size(tmp_path, art, _addr(1, "HIGH"))
-    assert (cs.addressed_high, cs.body_lines, cls) == (1, 0, "large")
+    assert (cs.addressed_high, cs.body_lines, cls) == (1, 0, "small")
 
 
 def test_live_without_panel_review_diffs_whole_file_large(tmp_path):
@@ -853,8 +854,9 @@ def _compute(tmp_path, art, rows, *, notes="panel=0.1.0,0.0.0,0.0.0", highs="0",
 
 
 def test_advisory_reason_precedence_order():
+    # Set 8 SD1: addressed-high is retired from the reason vocabulary.
     assert ap.ADVISORY_REASONS == (
-        "error", "high-on-tapered-pass", "high-unknown-roster", "addressed-high",
+        "error", "high-on-tapered-pass", "high-unknown-roster",
         "unknown-tier", "snapshot-absent", "snapshot-empty", "no-promote", "size")
 
 
@@ -958,3 +960,143 @@ def test_forced_exception_gives_reason_error_exit_0(tmp_path, monkeypatch, capsy
     assert exc.value.code == 0
     g = _adv(capsys.readouterr().out)
     assert (g[1], g[2], g[4]) == ("3", "all", "error")
+
+
+# ---------------------------------------------------------------------------
+# Set 8 T1 (R1, SD1, SD2, DM1): the size class ignores Addressed HIGHs
+# ---------------------------------------------------------------------------
+
+_FULL_P1 = "user-advocate,devils-advocate,pragmatist"
+
+
+def _high_addr():
+    return "| [HIGH] | devils-advocate | c | Addressed | fixed |"
+
+
+def _snap_body_change(text, n_removed):
+    """A snapshot whose body differs from `text` by `n_removed` removed lines
+    plus the one `x` line added: n_removed + 1 changed body lines."""
+    return text.replace("## Objective\n\nx\n",
+                        "## Objective\n\n" + "".join(f"old {i}\n" for i in range(n_removed)), 1)
+
+
+def _stage_e2e(tmp_path, rows, *, changed, snapshot="present", pass_n=2):
+    """Stage an archivable pass whose pre-dispatch snapshot differs from the
+    live body by `changed` lines (`changed` >= 2). `snapshot` is 'present',
+    'absent', 'empty' or 'no-promote'."""
+    (tmp_path / ".git").mkdir(exist_ok=True)
+    p = tmp_path / "01_spec.md"
+    fx.stamp_then_stage_pass(p, "sdd", latest_rows=rows, mode="normal")
+    _write_snapshot(tmp_path, p, changed=changed, snapshot=snapshot, pass_n=pass_n)
+    return p
+
+
+def _write_snapshot(root, p, *, changed, snapshot="present", pass_n=2):
+    snap = ap._snapshot_path(root, p, pass_n)
+    assert snap is not None
+    snap.parent.mkdir(parents=True, exist_ok=True)
+    if snapshot == "absent":
+        return
+    if snapshot == "empty":
+        snap.write_bytes(b"")
+    else:
+        snap.write_text(_snap_body_change(p.read_text(encoding="utf-8"), changed - 1),
+                        encoding="utf-8")
+    if snapshot != "no-promote":
+        (snap.parent / f"{p.stem}-draft-p{pass_n}.md").write_text("draft\n", encoding="utf-8")
+
+
+def test_one_addressed_high_four_lines_advises_roster_2(tmp_path):
+    p = _stage_e2e(tmp_path, [_high_addr()], changed=4)
+    r = _archive(p, 1, "--panel-roster", _FULL_P1)
+    assert r.returncode == 0, r.stderr
+    g = _adv(r.stdout)
+    assert (g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7]) == (
+        "3", "2", "user-advocate,devils-advocate", "small", "size", "4", "1", "1")
+
+
+def test_three_addressed_one_high_twelve_lines_is_small(tmp_path):
+    rows = [_high_addr(), "| [MED] | pragmatist | m1 | Addressed | f |",
+            "| [LOW] | user-advocate | l1 | Addressed | f |"]
+    p = _stage_e2e(tmp_path, rows, changed=12)
+    g = _adv(_archive(p, 1, "--panel-roster", _FULL_P1).stdout)
+    assert (g[1], g[3], g[5], g[6], g[7]) == ("2", "small", "12", "3", "1")
+
+
+@pytest.mark.parametrize("n_addr,changed", [(1, 13), (4, 2)])
+def test_addressed_high_large_at_thirteen_lines_or_four_addressed(tmp_path, n_addr, changed):
+    rows = [_high_addr()] + [f"| [MED] | pragmatist | m{i} | Addressed | f |"
+                             for i in range(n_addr - 1)]
+    p = _stage_e2e(tmp_path, rows, changed=changed)
+    g = _adv(_archive(p, 1, "--panel-roster", _FULL_P1).stdout)
+    assert (g[1], g[2], g[3], g[4]) == ("3", "all", "large", "size")
+
+
+@pytest.mark.parametrize("snapshot,reason", [("absent", "snapshot-absent"),
+                                             ("empty", "snapshot-empty"),
+                                             ("no-promote", "no-promote")])
+def test_addressed_high_unmeasured_size_names_missing_input(tmp_path, snapshot, reason):
+    p = _stage_e2e(tmp_path, [_high_addr()], changed=4, snapshot=snapshot)
+    g = _adv(_archive(p, 1, "--panel-roster", _FULL_P1).stdout)
+    assert (g[1], g[3], g[4]) == ("3", "large", reason)
+
+
+@pytest.mark.parametrize("roster,reason", [("user-advocate,devils-advocate",
+                                            "high-on-tapered-pass"),
+                                           (None, "high-unknown-roster")])
+def test_high_on_tapered_or_rosterless_row_overrides_small(tmp_path, roster, reason):
+    p = _stage_e2e(tmp_path, [_high_addr()], changed=4)
+    flags = [] if roster is None else ["--panel-roster", roster]
+    g = _adv(_archive(p, 1, *flags).stdout)
+    assert (g[1], g[2], g[3], g[4]) == ("3", "all", "small", reason)
+
+
+def test_two_pass_loop_small_high_fix_then_tapered_high_restores_full(tmp_path):
+    p = _stage_e2e(tmp_path, [_high_addr()], changed=4)
+    g1 = _adv(_archive(p, 1, "--panel-roster", _FULL_P1).stdout)
+    assert (g1[0], g1[1]) == ("3", "2")
+    survivors = g1[2]
+    # Pass 3 dispatches exactly pass 2's survivors and raises one HIGH.
+    text = p.read_text(encoding="utf-8")
+    assert fx._STAGE_LATEST_HEADER in text
+    p.write_text(text.replace(fx._STAGE_LATEST_HEADER, fx._STAGE_LATEST_HEADER
+                              + "| [HIGH] | user-advocate | c2 | Addressed | fixed |\n", 1),
+                 encoding="utf-8")
+    _write_snapshot(tmp_path, p, changed=2, pass_n=3)
+    g2 = _adv(_archive(p, 1, "--panel-roster", survivors).stdout)
+    assert (g2[0], g2[1], g2[2], g2[4]) == ("4", "3", "all", "high-on-tapered-pass")
+
+
+def test_small_or_zero_class_never_reason_addressed_high(tmp_path):
+    art = _taper_fixture(tmp_path, rel="specs/F1-x/01_spec.md", live_body=_changed(3))
+    for n_addr in range(0, 5):
+        for n_high in range(0, n_addr + 1):
+            rows = _addr(n_high, "HIGH") + _addr(n_addr - n_high)
+            for notes, highs in (("panel=0.1.0,0.0.0,0.0.0", "0"),
+                                 ("panel=1.0.0,0.0.0,0.0.0", "1")):
+                adv = _compute(tmp_path, art, rows, notes=notes, highs=highs)
+                if adv.size_class in ("small", "zero"):
+                    assert adv.reason != "addressed-high", (n_addr, n_high, notes)
+    assert ap.ADVISORY_REASONS == (
+        "error", "high-on-tapered-pass", "high-unknown-roster",
+        "unknown-tier", "snapshot-absent", "snapshot-empty", "no-promote", "size")
+
+
+@pytest.mark.parametrize("size,cls", [
+    (ap.ChangeSize(1, 1, 0, "measured"), "small"),
+    (ap.ChangeSize(3, 3, 12, "measured"), "small"),
+    (ap.ChangeSize(1, 1, 13, "measured"), "large"),
+    (ap.ChangeSize(4, 1, 2, "measured"), "large"),
+    (ap.ChangeSize(1, 1, None, "snapshot-absent"), "large"),
+    (ap.ChangeSize(0, 0, 0, "no-edit"), "zero"),
+])
+def test_classify_change_ignores_addressed_high(size, cls):
+    assert ap.classify_change(size) == cls
+
+
+def test_size_classes_doc_states_no_addressed_high_condition():
+    doc = ap.TAPER_SIZE_CLASSES_DOC
+    small = doc[doc.index("small —"):doc.index("large —")]
+    assert "12 changed" in small and "3 Addressed" in small
+    assert "snapshot" in small
+    assert "HIGH" not in small

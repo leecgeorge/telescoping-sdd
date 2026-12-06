@@ -80,6 +80,34 @@ SPLIT_REWRITES = [
 
 # (heading, old, new) — `heading` scopes the substitution to one MOVED section.
 POST_SPLIT_CONTENT_EDITS: list[tuple[str, str, str]] = [
+    # Set 8 T16 (R5, R8; design Decision Point 7): the cap rows offer three
+    # choices, a Cap accounting row for simplify-or-delete, and each STRICT-BAR
+    # entry question names each option's cost. Five entries, one per edit.
+    (
+        '## Strict-Bar Convergence Mode',
+        '→ stop at the cap gate (ask user: continue or move on). Under cap → stay NORMAL',
+        "→ stop at the cap gate (ask the user, with each option's cost, per `panel-review.md` § The Loop step 8: continue reviewing, simplify or delete the passage the HIGHs keep landing in, or move on; when no single passage stands out, the simplify-or-delete choice is omitted and the question says so). Under cap → stay NORMAL",
+    ),
+    (
+        '## Strict-Bar Convergence Mode',
+        '→ stop at the cap gate (ask user: continue or move on). Under cap → dispose the strict HIGHs',
+        "→ stop at the cap gate (ask the user, with each option's cost, per `panel-review.md` § The Loop step 8: continue reviewing, simplify or delete the passage the HIGHs keep landing in, or move on; when no single passage stands out, the simplify-or-delete choice is omitted and the question says so). Under cap → dispose the strict HIGHs",
+    ),
+    (
+        '## Strict-Bar Convergence Mode',
+        '| User chooses "move on" / accepts remaining HIGHs at the 5-pass cap gate | N/A — the loop exits |',
+        '| User chooses "simplify or delete" at the 5-pass cap gate | No — the simplification is routed as a substantive change through the phase\'s drafting agent; the counter keeps counting, so the cap question returns after the next pass if unresolved HIGHs remain |\n| User chooses "move on" / accepts remaining HIGHs at the 5-pass cap gate | N/A — the loop exits |',
+    ),
+    (
+        '## Strict-Bar Convergence Mode',
+        'XX% deferred downstream). Switch the next pass to strict-bar mode? (yes / no)',
+        'XX% deferred downstream). Switch the next pass to strict-bar mode? Yes: the next pass uses the strict-bar prompts, and exiting strict bar costs one extra cross-check pass, which does not count toward the cap. No: the next pass stays NORMAL, and the trigger may fire again after it. (yes / no)',
+    ),
+    (
+        '## Strict-Bar Convergence Mode',
+        'Switch the next pass to strict-bar mode? (yes / no)"\n\n- **User says yes**',
+        'Switch the next pass to strict-bar mode? Yes: the next pass uses the strict-bar prompts, and exiting strict bar costs one extra cross-check pass, which does not count toward the cap. No: the next pass stays NORMAL, and the trigger may fire again after it. (yes / no)"\n\n- **User says yes**',
+    ),
     # severity-definition-and-exit-predicate (v2.25.0): the unresolved-HIGH
     # exit predicate. These land in the SAME commit as the prose edit — the
     # fidelity check goes red the instant the convergence prose changes.

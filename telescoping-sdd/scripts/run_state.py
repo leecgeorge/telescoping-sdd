@@ -58,6 +58,7 @@ from pending_review import (
     owning_dir_route,
     partition_keys,
     read_pending_review,
+    read_not_significant_closes,
     scope_of_key,
     tier_of_scope,
 )
@@ -93,6 +94,11 @@ OBLIGATION_UPSTREAM_DRIFT = "upstream-drift"
 # --- Notice kinds (Unit C0 AD17): informational, never obligations ----------
 NOTICE_PENDING_ELSEWHERE = "pending-elsewhere"
 NOTICE_UNBOUND = "unbound"
+# Set 8 C6 (DM7): a recorded not-significant close of an upstream panel
+# re-review obligation; subject `<doc_rel> @ <hash16>` so the collapsed form
+# keeps the hash.
+NOTICE_CLOSED_NOT_SIGNIFICANT = "closed-not-significant"
+CLOSED_NOT_SIGNIFICANT_ROUTE = "ask for the upstream panel re-review to run it anyway"
 # The out-of-lane containment-escaping keys' group subject; sorts last.
 NO_SCOPE_SUBJECT = "(no scope)"
 PENDING_ELSEWHERE_LABEL = "pending elsewhere — not resolvable from here"
@@ -463,6 +469,20 @@ def _append_marker_obligations(
                     project_root, ks[0], keys, target_rel=target_rel,
                     running_tier=running_tier, use="run-state",
                 ),
+            )
+        )
+    # Set 8 C6: one notice per in-scope not-significant close record, from the
+    # same strict read; SI7 applies the scope, containment and record filters.
+    for doc_rel, record in read_not_significant_closes(
+        data, target_rel, project_root=project_root
+    ):
+        h = display_text(record["hash"], max_len=DISPLAY_ARG_MAX)
+        notices.append(
+            Notice(
+                kind=NOTICE_CLOSED_NOT_SIGNIFICANT,
+                subject=f"{display_text(doc_rel, max_len=DISPLAY_ARG_MAX)} @ {h}",
+                detail=f"closed as not significant (re-stamp hash {h})",
+                route=CLOSED_NOT_SIGNIFICANT_ROUTE,
             )
         )
 

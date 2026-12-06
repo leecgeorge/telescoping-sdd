@@ -807,17 +807,19 @@ SWEEP_ALLOW = (
         "Panel skip",
         "Panel-skip trigger read; blueprint mirror.",
     ),
+    # Set 8 T17: the cap entry offers SD14's three choices; "each remaining HIGH"
+    # is the move-on option's cost AT THE CAP GATE, not the convergence exit rule.
     (
         "spec-driven-dev/references/troubleshooting.md",
-        "remaining HIGH concerns",
-        "accept remaining HIGH concerns as known risks",
-        "One of the three options offered AT THE CAP GATE, not a statement of "
-        "the convergence exit rule.",
+        "remaining HIGH",
+        "simplify or delete",
+        "The move-on option's cost AT THE CAP GATE, not a statement of the "
+        "convergence exit rule.",
     ),
     (
         "project-blueprint/references/troubleshooting.md",
-        "remaining HIGH concerns",
-        "accept remaining HIGH concerns as known risks",
+        "remaining HIGH",
+        "simplify or delete",
         "Cap-gate option; blueprint mirror.",
     ),
 )
@@ -1615,8 +1617,8 @@ A2_NO_TRIVIAL_EXCEPTION = (
 # rewrite is left uncovered.
 A2_PARA_CAP = "**Cap: 5 passes.**"
 A2_PARA_STOP_AND_ASK = (
-    "If unresolved HIGH concerns remain after 5 passes, stop and ask the user: "
-    "continue reviewing, or move on."
+    # Set 8 T14 (SD14, SI10): three choices, each with its cost.
+    'If unresolved HIGH concerns remain after 5 passes, stop and ask the user, naming the cost of each choice: continue reviewing (another pass of up to 3 panelists; the cap counter resets, so this question does not return for 5 more passes), simplify or delete `<passage>` (one drafting dispatch, then the next pass reviews the result; the counter keeps counting, so this question returns after that pass if unresolved HIGHs remain), or move on (no further pass; each remaining HIGH stands as a known risk or, where a downstream artifact exists, is deferred to a later phase, unreviewed by another pass).'
 )
 A2_PARA_LOOP_REPEAT = (
     "Otherwise (the priced-edit evaluation says continue — an unresolved HIGH "
@@ -1624,10 +1626,8 @@ A2_PARA_LOOP_REPEAT = (
     "reached), repeat from step 1 against the updated artifact."
 )
 A2_PARA_FRESH_READ = (
-    "Each new pass reads the full doc fresh — including the cleared "
-    "`### Latest pass detail` and the cumulative `### Sealed dispositions` "
-    "list (panelists are instructed not to re-raise sealed items unless they "
-    "have new substantive evidence)."
+    # Set 8 T12 (SD12): a later pass is scoped by default.
+    "Each new pass is dispatched per `panel-review-modes.md` § Scoped late pass (manually scoped) — scoped by default after a loop's first pass, read in full under that section's exceptions — and still receives the cleared `### Latest pass detail` and the cumulative `### Sealed dispositions` list (panelists are instructed not to re-raise sealed items unless they have new substantive evidence)."
 )
 A2_PARA_MEDLOW = (
     "They do not block **condition 1** — that test is HIGH-only. But a MED or "
