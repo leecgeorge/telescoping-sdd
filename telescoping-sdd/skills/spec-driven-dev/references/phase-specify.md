@@ -116,6 +116,10 @@ For each issue found:
 
 If any issues were fixed, repeat the self-review on the updated spec — fixes can introduce new issues. If a pass finds no issues, stop immediately. Do not exceed 5 review passes total.
 
+## Pre-panel validation
+
+Before the panel's first pass, run `python <script-path>/validate_spec.py specs/F<n>-<slug>/ --pre-panel spec` and route its result per `references/panel-review.md` § Pre-panel validation.
+
 ## Spec Panel Review
 
 After the spec self-review is complete, run the spec panel against `specs/F<n>-<slug>/01_spec.md` following the loop described in `references/panel-review.md`.
@@ -129,6 +133,8 @@ There are no upstream approved artifacts at this phase — pass the current spec
 > This feature is PLAN-driven, so a thin `## Objective` — the `**From PLAN F<n>:**` provenance pointer plus a one-line gloss — is the sanctioned form, not a gap. Do not raise the Objective as under-specified **merely because it is brief**.
 
 The sanction is deliberately narrow: it sanctions *brevity* and nothing else. A panelist must still scrutinise whether the gloss is faithful — a gloss that **paraphrase**s PLAN's problem statement back in local words says nothing PLAN does not already say, and a pointer that glosses what the PLAN entry *says* can be false from the moment it is written. Seam-presence checks (GIVEN/WHEN/THEN, `[CFC-N]` tags, Boundaries, the Approval block) are unaffected.
+
+On this Phase 1 artifact every panelist dispatch carries the altitude block of `references/panel-review.md` § The Loop step 1, and the condenser dispatch carries its `**Altitude rule.**` paragraph (step 2).
 
 ## Validation and approval
 

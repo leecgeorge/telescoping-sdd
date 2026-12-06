@@ -71,6 +71,10 @@ For each issue found:
 - **Fix it directly** in PLAN.md if the scope and architecture are clearly authoritative (e.g., a missing feature for an uncovered goal, a dependency that contradicts the architecture)
 - **Stop and ask the user** if the conflict is ambiguous (e.g., whether a goal is sufficiently covered by existing features, or how to prioritize features within constraints)
 
+## Pre-panel validation
+
+Before the panel's first pass, run `python <script-path>/validate_blueprint.py blueprint/ --pre-panel plan` and route its result per `references/panel-review.md` § Pre-panel validation.
+
 ## Plan Panel Review
 
 After the scope-architecture-plan consistency check is complete, run the plan panel against `blueprint/03_PLAN.md` following the loop described in `references/panel-review.md`.

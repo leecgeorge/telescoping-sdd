@@ -561,3 +561,45 @@ def test_trim_paragraph_does_not_imply_v2_is_current(path: Path) -> None:
     text = _read(path)
     assert "for every v2-approved artifact" not in text, path
     assert "for every v2- or v3-approved artifact" in text, path
+
+
+# --- Set 14 (R2): the condenser receives the altitude paragraph on Phase 1 ---
+STEP2_ALTITUDE_SENTENCE = (
+    "On a Phase 1 artifact the condenser dispatch also includes, verbatim, the "
+    "`**Altitude rule.**` paragraph step 1 appends for panelists, and names the "
+    "downstream artifact: `design.md` for a spec, `ARCHITECTURE.md` for a SCOPE."
+)
+
+
+@pytest.mark.parametrize("path", BOTH)
+def test_step2_condenser_dispatch_includes_altitude_paragraph(path: Path) -> None:
+    assert STEP2_ALTITUDE_SENTENCE in _extract_loop_step2(_read(path), path)
+
+
+# --- Set 14 T18 (R2): the condenser's Phase 1 altitude input and rule ------
+CONDENSER_ALTITUDE_INPUT = (
+    "Phase 1 only: the `**Altitude rule.**` paragraph and the downstream artifact's name."
+)
+CONDENSER_DEFERRAL_RULE = (
+    "On a Phase 1 artifact, a row whose fix would be content the downstream artifact owns "
+    "is proposed `Deferred → design.md` (spec) or `Deferred → ARCHITECTURE.md` (SCOPE), "
+    "never `Addressed`; on a Phase 2 or Phase 3 artifact the proposal rules are unchanged."
+)
+
+
+def test_condenser_inputs_name_altitude_rule_phase1() -> None:
+    inputs = _extract_section(_read(CONDENSER), "## Inputs (from the dispatch prompt)", CONDENSER)
+    assert CONDENSER_ALTITUDE_INPUT in inputs
+
+
+def test_condenser_proposes_deferral_for_mechanism_phase1() -> None:
+    what = _extract_section(_read(CONDENSER), "## What to do", CONDENSER)
+    step4 = next(l for l in what.split("\n") if l.startswith("4. "))
+    assert CONDENSER_DEFERRAL_RULE in step4
+    assert "the orchestrator disposes" in step4
+
+
+def test_condenser_altitude_rule_limited_to_phase1() -> None:
+    body = _read(CONDENSER)
+    assert body.count(CONDENSER_DEFERRAL_RULE) == 1
+    assert "on a Phase 2 or Phase 3 artifact the proposal rules are unchanged" in body

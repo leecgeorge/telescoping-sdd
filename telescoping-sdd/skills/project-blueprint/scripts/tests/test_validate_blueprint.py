@@ -291,6 +291,12 @@ def _build_synthetic_marketplace(tmp_path: Path) -> Path:
     shutil.copy2(
         src_scripts / "working_state_checks.py", dst_scripts / "working_state_checks.py"
     )
+    # pre_panel.py is a runtime import of both validators (Set 14: the
+    # --pre-panel classifier and renderer); likewise shipped.
+    shutil.copy2(src_scripts / "pre_panel.py", dst_scripts / "pre_panel.py")
+    # artifact_lint.py is a runtime import of both validators (Set 14: the
+    # altitude and SHA lints); likewise shipped.
+    shutil.copy2(src_scripts / "artifact_lint.py", dst_scripts / "artifact_lint.py")
 
     src_validator = (
         _REPO_ROOT / "telescoping-sdd" / "skills" / "project-blueprint" / "scripts"

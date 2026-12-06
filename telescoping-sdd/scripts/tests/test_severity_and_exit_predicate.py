@@ -74,7 +74,9 @@ C1_LABEL = (
 C1_HIGH = (
     "`[HIGH]` — the artifact is **wrong as written**: it contradicts itself or "
     "an approved upstream artifact, regresses a decision already made, commits "
-    "to something that cannot be implemented as stated, or asserts something "
+    "to something that cannot be implemented as stated (leaving to a later "
+    "phase a mechanism that phase owns is not 'cannot be implemented as "
+    "stated'), or asserts something "
     "factually false about the codebase, its dependencies, or a prior approved "
     "artifact — a helper or module that does not exist, an incorrect "
     "description of current behaviour, a file path that has moved, or a "
@@ -2452,3 +2454,69 @@ def test_module_docstring_stale_exit_clause_removed():
     assert stale not in doc, (
         f"the stale exit clause survives in the module docstring: {stale!r}"
     )
+
+
+# --- Set 14 (R1, AD16): the altitude clause and the Phase 1 dispatch block ---
+
+HIGH_LATER_PHASE_CLAUSE = (
+    " (leaving to a later phase a mechanism that phase owns is not 'cannot be "
+    "implemented as stated')"
+)
+ORCH_PARA_LABEL = "**Sending the Phase 1 block (orchestrator; not dispatched).**"
+GLOSS_START = "(Orchestrator note; not dispatched.) In the `[HIGH]` clause, a later phase"
+
+
+def _blockquote_range(content: str) -> str:
+    """Step 1's blockquote: the first line whose first non-space character is
+    `>` after the Review-scope block, to the last consecutive such line."""
+    step1 = _step_1(content)
+    lines = step1[step1.index("**Review scope —"):].split("\n")
+    start = next(i for i, l in enumerate(lines) if l.lstrip().startswith(">"))
+    end = start
+    while end + 1 < len(lines) and lines[end + 1].lstrip().startswith(">"):
+        end += 1
+    return "\n".join(lines[start:end + 1])
+
+
+@pytest.mark.parametrize("path,tier", BOTH_PANELS)
+def test_high_bullet_carries_later_phase_clause(path, tier):
+    assert HIGH_LATER_PHASE_CLAUSE in _step_1(_read(path)), tier
+
+
+def test_phase1_dispatch_block_byte_identical_and_complete():
+    blocks = {tier: _blockquote_range(_read(p)) for tier, p in PANEL_COPIES.items()}
+    assert blocks["sdd"] == blocks["blueprint"]
+    block = blocks["sdd"]
+    assert block.startswith("   > **Phase 1 altitude rule.**")
+    for frag in ("`[MED]`", "`Deferred → design.md`", "`Deferred → ARCHITECTURE.md`",
+                 "Its disposition is still priced per step 8"):
+        assert frag in block, frag
+
+
+def test_phase1_block_holds_no_orchestrator_text():
+    block = _blockquote_range(_read(SDD_PANEL)).lower()
+    assert "orchestrator" not in block and "not dispatched" not in block
+
+
+@pytest.mark.parametrize("path,tier", BOTH_PANELS)
+def test_orchestrator_instruction_limits_block_to_phase1(path, tier):
+    step1 = _step_1(_read(path))
+    i = step1.index(ORCH_PARA_LABEL)
+    para = step1[i:step1.index("\n\n", i)]
+    assert "On a Phase 1 artifact only" in para
+    assert "`phase-specify.md` (spec)" in para and "`phase-scope.md` (SCOPE)" in para
+    assert "On a Phase 2 or Phase 3 pass no altitude block is dispatched." in para
+    assert step1.index(ORCH_PARA_LABEL) > step1.index(_blockquote_range(_read(path)))
+
+
+@pytest.mark.parametrize("path,tier", BOTH_PANELS)
+def test_later_phase_gloss_names_chain(path, tier):
+    content = _read(path)
+    step1 = _step_1(content)
+    g = step1.index(GLOSS_START)
+    gloss = step1[g:step1.index("\n\n", g)]
+    for pair in ("spec to design", "design to tasks", "SCOPE to ARCHITECTURE", "ARCHITECTURE to PLAN"):
+        assert pair in gloss, pair
+    assert g > step1.index(ORCH_PARA_LABEL) > step1.index("**Review scope —")
+    c1 = content[content.index(C1_LABEL):content.index("**Review scope —")]
+    assert GLOSS_START not in c1 and GLOSS_START not in _blockquote_range(content)

@@ -15,13 +15,14 @@ You do **not** dispose concerns, run a self-check, confirm the halt-routing `[up
 - The **N findings-file paths** — `.sdd/panel-findings/<findings_scope>/<artifact-stem>-p<PASS>-<panelist>.md` (one per dispatched panelist).
 - The **artifact-under-review path**.
 - The **phase number** (1, 2, or 3) — governs whether a `SCOPE` tag applies.
+- Phase 1 only: the `**Altitude rule.**` paragraph and the downstream artifact's name.
 
 ## What to do
 
 1. **Read every findings file in full from disk.** Never work from anything pasted inline — read the paths you were given. Read the `## Machine findings` list in each (each line is `- [SEVERITY] <one-line concern> — <one-line rationale>`); you may consult `## Assessment (human)` for context but never copy its prose into your output. Before merging any of them or returning anything, check every path per `## Fail closed on an unusable input`; if any check fails, stop there.
 2. **Dedupe and merge overlapping concerns across panelists.** When two or more panelists raise the same concern, emit **one merged row**: `ANCHOR-REFS` lists **every** contributing anchor id and `SOURCE` names **every** contributing panelist (comma-separated).
 3. **Propose a `SCOPE` tag** on each Phase 2/3 HIGH row (`[contract]`, `[detail]` — Phase 3 only, or `[upstream]`), using cross-panelist context. This may differ from a panelist's own `scope_hint` — that is expected; you have the whole set in view. It is a **candidate** the orchestrator confirms. On Phase 1 rows leave `SCOPE` empty.
-4. **Propose a disposition** for each row from the frozen vocabulary (below). This is a proposal only — the orchestrator disposes.
+4. **Propose a disposition** for each row from the frozen vocabulary (below). This is a proposal only — the orchestrator disposes. On a Phase 1 artifact, a row whose fix would be content the downstream artifact owns is proposed `Deferred → design.md` (spec) or `Deferred → ARCHITECTURE.md` (SCOPE), never `Addressed`; on a Phase 2 or Phase 3 artifact the proposal rules are unchanged.
 5. **Return only the compact table** — nothing before or after it — **except** the refusal line in `## Fail closed on an unusable input`, which is returned **instead of** the table. No prose, no summary, no MED/LOW bodies beyond their one-line row.
 
 ## Fail closed on an unusable input

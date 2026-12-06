@@ -787,3 +787,54 @@ def test_autonomy_boundary_carries_r5_row(tier):
 def test_doctrine_names_advisory_and_posture_literals(tier):
     assert "`PANEL-ROSTER-ADVISORY:`" in panel_section(tier, "Tapered roster")
     assert "`PANEL-POSTURE:" in panel_section(tier, "Rigour posture")
+
+
+# ---------------------------------------------------------------------------
+# Set 14 T16: re-route return form, SEAL-08 move, pass-summary records
+# ---------------------------------------------------------------------------
+
+_REROUTED_LIT = "`row <k>: re-routed — <site>`"
+
+
+@pytest.mark.parametrize("tier", ["sdd", "blueprint"])
+def test_applying_fixes_carries_rerouted_return_form(tier):
+    g = _line(_apply(tier), "- (g) ")
+    assert _REROUTED_LIT in g
+    assert "it counts as applied and the row stays `Addressed`" in g
+
+
+@pytest.mark.parametrize("tier", ["sdd", "blueprint"])
+def test_sequence_item2_points_to_fix_brief_check(tier):
+    assert ("On a Phase 1 artifact, step 4's fix-brief check has run on these Notes first."
+            in _line(_apply(tier), "2. "))
+
+
+@pytest.mark.parametrize("tier", ["sdd", "blueprint"])
+def test_seal08_paragraph_in_autonomy_boundary(tier):
+    auto = panel_section(tier, "Autonomy Boundary")
+    para = _line(auto, "**Direct application (SEAL-08).**")
+    for label in ("SEAL-08 case (a)", "SEAL-08 case (b)", "SEAL-08 case (c)"):
+        assert label in para, label
+    assert "**Direct application (SEAL-08).**" not in _apply(tier)
+    assert "direct-application cases of § Autonomy Boundary (SEAL-08)" in _apply(tier)
+
+
+@pytest.mark.parametrize("tier", ["sdd", "blueprint"])
+def test_no_direct_application_cases_below_phrase(tier):
+    assert "direct-application cases below" not in _PANEL_REVIEW[tier].read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("tier", ["sdd", "blueprint"])
+def test_seal08_dependent_literals_intact(tier):
+    s = _apply(tier)
+    assert "rows to the user (SEAL-08 b)" in s
+    assert "SEAL-08 (b) hand-off." in s
+
+
+@pytest.mark.parametrize("tier", ["sdd", "blueprint"])
+def test_pass_summary_records_reroutes_altitude_and_pre_panel(tier):
+    ps = panel_section(tier, "Pass summary surface")
+    assert "`re-routed: row <k> → <entry>`" in ps
+    assert "`Altitude self-check: clean (<n> sentences checked)`" in ps
+    assert "pre-panel outcome" in ps and "FAIL keys the drafter cleared" in ps
+    assert panel_section("sdd", "Pass summary surface") == panel_section("blueprint", "Pass summary surface")

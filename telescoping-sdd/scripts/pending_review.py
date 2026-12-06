@@ -24,7 +24,7 @@ import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import AbstractSet, Dict, Iterable, List, Optional, Tuple
+from typing import AbstractSet, Dict, Iterable, List, Optional, Sequence, Tuple
 
 try:  # POSIX advisory file locking (audit R3.4)
     import fcntl as _fcntl
@@ -1530,41 +1530,59 @@ def reconcile_pending_review(
     concurrent upsert can't be lost — a clear is idempotently re-derivable from
     the Trajectory, but a reconcile interleaving an upsert could otherwise
     resurrect a just-cleared entry or drop a just-created one.
+
+    With no marker file there is nothing to clear: return [] before taking
+    the lock, so plain validation creates no `.sdd/` (Set 14 R10, AD13).
     """
+    if not _marker_path(project_root).exists():
+        return []
     with _marker_lock(project_root):
         data = read_pending_review(project_root, strict=True)
         pending = data["pending"]
-        root = Path(project_root)
-        still_pending: list[tuple[str, str]] = []
-        changed = False
-        for key in list(pending):
-            if not _prefix_in_scope(key, path_prefix):
-                continue
-            entry = pending[key]
-            hash_short = str(entry.get("hash", ""))[:8]
-            anchor = _entry_anchor(entry)
-            expected_tag = f"upstream-panel {hash_short}"
-            if not _key_is_contained(root, key):
-                print(
-                    f"WARNING: pending-review marker key {key!r} escapes the project "
-                    f"root; skipping (not read).",
-                    file=sys.stderr,
-                )
-                still_pending.append((key, expected_tag))
-                continue
-            try:
-                doc_content = (root / key).read_text(encoding="utf-8-sig")  # BOM-tolerant (R2.5)
-            except OSError:
-                still_pending.append((key, expected_tag))
-                continue
-            if _doc_has_qualifying_tag(doc_content, hash_short, anchor):
-                del pending[key]
-                changed = True
-            else:
-                still_pending.append((key, expected_tag))
-        if changed:
-            _persist_or_unlink_marker(root, data)
+        still_pending, satisfied = _still_pending_in_scope(project_root, path_prefix, pending)
+        for key in satisfied:
+            del pending[key]
+        if satisfied:
+            _persist_or_unlink_marker(Path(project_root), data)
         return still_pending
+
+
+def _still_pending_in_scope(
+    project_root: Path, path_prefix: str, pending: dict
+) -> "tuple[list[tuple[str, str]], list[str]]":
+    """AD14 (Set 14). For the in-scope entries of `pending`: the still-pending
+    `(doc, expected_tag)` pairs and the satisfied keys. Reads the target docs;
+    writes nothing and takes no lock (`reconcile_pending_review` calls it under
+    its lock; `pending_review_readout` calls it without one). A hostile key is
+    reported on stderr and kept pending; an unreadable doc is kept pending."""
+    root = Path(project_root)
+    still_pending: list[tuple[str, str]] = []
+    satisfied: list[str] = []
+    for key in list(pending):
+        if not _prefix_in_scope(key, path_prefix):
+            continue
+        entry = pending[key]
+        hash_short = str(entry.get("hash", ""))[:8]
+        anchor = _entry_anchor(entry)
+        expected_tag = f"upstream-panel {hash_short}"
+        if not _key_is_contained(root, key):
+            print(
+                f"WARNING: pending-review marker key {key!r} escapes the project "
+                f"root; skipping (not read).",
+                file=sys.stderr,
+            )
+            still_pending.append((key, expected_tag))
+            continue
+        try:
+            doc_content = (root / key).read_text(encoding="utf-8-sig")  # BOM-tolerant (R2.5)
+        except OSError:
+            still_pending.append((key, expected_tag))
+            continue
+        if _doc_has_qualifying_tag(doc_content, hash_short, anchor):
+            satisfied.append(key)
+        else:
+            still_pending.append((key, expected_tag))
+    return still_pending, satisfied
 
 
 def _obligation_is_unsatisfiable(project_root: Path, key: str, entry: dict) -> bool:
@@ -1984,29 +2002,71 @@ def reconcile_to_result(
     ``use="gate-fail"``; a key in the target's own scope keeps ``decline_cmd``.
     Every key and ``expected_tag`` echo goes through ``display_text``.
     """
+    try:
+        still_pending = reconcile_pending_review(project_root, path_prefix)
+    except MarkerCorruptError as exc:
+        return _corrupt_marker_result(exc, decline_cmd)
+    # The marker parsed (reconcile_pending_review succeeded above); a non-strict
+    # re-read fetches the post-clear entries and close records.
+    marker = read_pending_review(project_root, strict=False)
+    return obligations_to_result(
+        project_root, path_prefix, marker, still_pending,
+        decline_cmd=decline_cmd, restore_cmd=restore_cmd, running_tier=running_tier,
+    )
+
+
+def pending_review_readout(
+    project_root: Path,
+    path_prefix: str,
+    *,
+    decline_cmd: str,
+    restore_cmd: str = "",
+    running_tier: Optional[str] = None,
+) -> ValidationResult:
+    """I6 (Set 14). The checks `reconcile_to_result` would report for
+    `path_prefix`, with no clearing, no lock and no file created or removed.
+    An obligation whose qualifying tag is already present reads as satisfied:
+    its key is left out of the `pending` map passed to `obligations_to_result`.
+    A corrupt or unknown-schema marker gives the same single `pending-review`
+    FAIL; a non-object entry under an in-scope key raises as reconcile does."""
+    if not _marker_path(project_root).exists():
+        return ValidationResult()
+    try:
+        data = read_pending_review(project_root, strict=True)
+    except MarkerCorruptError as exc:
+        return _corrupt_marker_result(exc, decline_cmd)
+    still_pending, satisfied = _still_pending_in_scope(
+        project_root, path_prefix, data["pending"]
+    )
+    gone = set(satisfied)
+    marker = dict(data)
+    marker["pending"] = {k: v for k, v in data["pending"].items() if k not in gone}
+    return obligations_to_result(
+        project_root, path_prefix, marker, still_pending,
+        decline_cmd=decline_cmd, restore_cmd=restore_cmd, running_tier=running_tier,
+    )
+
+
+def obligations_to_result(
+    project_root: Path,
+    path_prefix: str,
+    marker: dict,
+    still_pending: "Sequence[tuple[str, str]]",
+    *,
+    decline_cmd: str,
+    restore_cmd: str = "",
+    running_tier: Optional[str] = None,
+) -> ValidationResult:
+    """AD14 (Set 14). The stranded WARNs, Set 8's close-record PASS lines and
+    the per-obligation FAILs, with `reconcile_to_result`'s prose. `marker` is
+    the whole marker data, its `pending` map holding no satisfied key. Writes
+    nothing and takes no lock."""
     tier_arg = running_tier or ""
 
     def _dt(text: str) -> str:
         return display_text(text, max_len=DISPLAY_ARG_MAX)
 
     result = ValidationResult()
-    try:
-        still_pending = reconcile_pending_review(project_root, path_prefix)
-    except MarkerCorruptError as exc:
-        result.add(
-            "pending-review",
-            False,
-            f"`.sdd/pending-review.json` is unreadable/corrupt ({exc}). Cannot "
-            f"verify upstream-panel obligations — inspect it, or clear with "
-            f"`{decline_cmd}`.",
-        )
-        return result
-
-    # The marker parsed (reconcile_pending_review succeeded above); a non-strict
-    # re-read fetches the remaining entry fields for classification and the
-    # stranded-obligation scan.
-    pending = read_pending_review(project_root, strict=False)["pending"]
-
     # Stranded-obligation surfacing (audit 3.5d). A pending entry whose target
     # file no longer exists AND is outside this run's prefix scope is typically a
     # renamed/deleted spec directory: the file moved out of scope, so the
@@ -2014,6 +2074,7 @@ def reconcile_to_result(
     # directory. Surface it as a WARN (out-of-scope only — an in-scope missing
     # file already surfaces as the FAIL below) so the obligation is never silent.
     root = Path(project_root)
+    pending = marker.get("pending", {}) if isinstance(marker, dict) else {}
     all_keys = list(pending)
     for key in pending:
         if _prefix_in_scope(key, path_prefix):
@@ -2038,9 +2099,8 @@ def reconcile_to_result(
 
     # Set 8 SI8: one PASS line per in-scope not-significant close record,
     # emitted before the nothing-pending return (the usual state after a close).
-    marker_data = read_pending_review(project_root, strict=False)
     for doc_rel, record in read_not_significant_closes(
-        marker_data, path_prefix, project_root=root
+        marker, path_prefix, project_root=root
     ):
         result.add("pending-review", True, format_close_pass_detail(doc_rel, record))
 
@@ -2085,6 +2145,20 @@ def reconcile_to_result(
                 f"panel and stamping that tag per hash-and-cascade.md step 3e (after "
                 f"`archive_pass.py {_dt(doc_rel)} --phase <N>`), OR {decline_part}.",
             )
+    return result
+
+
+
+
+def _corrupt_marker_result(exc: Exception, decline_cmd: str) -> ValidationResult:
+    result = ValidationResult()
+    result.add(
+        "pending-review",
+        False,
+        f"`.sdd/pending-review.json` is unreadable/corrupt ({exc}). Cannot "
+        f"verify upstream-panel obligations — inspect it, or clear with "
+        f"`{decline_cmd}`.",
+    )
     return result
 
 

@@ -442,13 +442,20 @@ def mask_code(text: str, *, spans: bool = True, html_comments: bool = False,
         ri = 0
         p = col
         jumped = False
+        # Cached `<!--` position on this line: p only moves forward, so a
+        # found opener at or after p is still the next one, and a failed
+        # search stays failed (keeps the scan linear on a line of many
+        # backtick runs and no comment opener).
+        cmt_q = -2  # -2: not searched yet
         while True:
             while ri < len(runs) and runs[ri][0] < p:
                 ri += 1
             next_run = runs[ri][0] if ri < len(runs) else blen
             next_cmt = -1
             if html_comments:
-                q = body.find("<!--", p)
+                if cmt_q == -2 or (cmt_q != -1 and cmt_q < p):
+                    cmt_q = body.find("<!--", p)
+                q = cmt_q
                 if q != -1 and lstart + q < no_comment_close_from:
                     next_cmt = q
                 elif q != -1:

@@ -433,3 +433,16 @@ def test_panel_log_has_no_consumer_outside_archive_pass():
     # test_findings_retention.py is the compensating guard (importing
     # archive_pass there would break the leaf layering).
     assert hits == ["scripts/archive_pass.py", "scripts/working_state_checks.py"], hits
+
+
+def test_self_check_altitude_row_archives_with_unmarked_shape(tmp_path):
+    # Set 14 AD17's accepted limitation: `(altitude)` is not a self-check
+    # letter, so the row archives and logs its Source verbatim, with no
+    # self-check marker in `shape`.
+    row = "| [MED] | [SELF-CHECK] (altitude) | a sentence fails the litmus | Addressed | moved to Decision Points |\n"
+    art = _spec(tmp_path, latest=row)
+    proc = _run(art, "--phase", "1")
+    assert proc.returncode == 0, proc.stderr
+    recs = _records(tmp_path)
+    assert [r["source"] for r in recs] == ["[SELF-CHECK] (altitude)"]
+    assert recs[0]["shape"] == []

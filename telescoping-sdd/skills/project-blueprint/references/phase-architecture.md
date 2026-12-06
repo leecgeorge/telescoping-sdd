@@ -57,6 +57,10 @@ For each issue found:
 - **Fix it directly** in ARCHITECTURE.md if the scope is clearly authoritative (e.g., a missing component for a stated goal, a technology choice that violates a constraint)
 - **Stop and ask the user** if the conflict is ambiguous (e.g., the scope is underspecified and the architecture made a reasonable but uncertain assumption)
 
+## Pre-panel validation
+
+Before the panel's first pass, run `python <script-path>/validate_blueprint.py blueprint/ --pre-panel architecture` and route its result per `references/panel-review.md` § Pre-panel validation.
+
 ## Architecture Panel Review
 
 After the scope-architecture consistency check is complete, run the architecture panel against `blueprint/02_ARCHITECTURE.md` following the loop described in `references/panel-review.md`.

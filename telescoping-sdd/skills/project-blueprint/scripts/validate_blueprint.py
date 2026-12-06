@@ -41,6 +41,7 @@ if str(_SHARED_SCRIPTS) not in sys.path:
     sys.path.append(str(_SHARED_SCRIPTS))
 
 from blueprint_common import (  # noqa: E402
+    add_lint_checks,
     add_resolution_checks,
     APPROVAL_HASH_LINE_STRICT,
     fail_key_counts,
@@ -169,6 +170,9 @@ from findings_removal import (  # noqa: E402
     format_findings_removal,
     remove_artifact_findings,
 )
+from artifact_lint import lint_artifact  # noqa: E402
+from pending_review import pending_review_readout  # noqa: E402
+from pre_panel import classify_pre_panel, render_pre_panel  # noqa: E402
 from working_state_checks import (  # noqa: E402
     advisory_records,
     find_gitignore_gaps,
@@ -1620,6 +1624,7 @@ def validate_scope(blueprint_dir: Path) -> ValidationResult:
     for finding in scan_for_downstream_refs(content, "SCOPE.md", BLUEPRINT_DOWNSTREAM_POLICY):
         result.add(finding.check_name, False, finding.detail, warn_only=finding.warn_only)
 
+    add_lint_checks(result, lint_artifact(content, "scope", "SCOPE.md"))  # Set 14 R5/R8
     return result
 
 
@@ -1707,6 +1712,7 @@ def validate_architecture(
     for finding in scan_for_downstream_refs(content, "ARCHITECTURE.md", BLUEPRINT_DOWNSTREAM_POLICY):
         result.add(finding.check_name, False, finding.detail, warn_only=finding.warn_only)
 
+    add_lint_checks(result, lint_artifact(content, "architecture", "ARCHITECTURE.md"))  # Set 14 R8
     return result
 
 
@@ -2009,6 +2015,7 @@ def validate_plan(
     validate_resolved(content, "PLAN.md", result)
     validate_panel_review(content, "PLAN.md", result)
 
+    add_lint_checks(result, lint_artifact(content, "plan", "PLAN.md"))  # Set 14 R8
     return result
 
 
@@ -2410,20 +2417,36 @@ _PHASE_LABELS = {
 }
 
 
-def _phase_results(args, blueprint_dir: Path, project_root: Optional[Path]):
+def _phase_results(
+    args, blueprint_dir: Path, project_root: Optional[Path], *, under_review: Optional[str] = None
+):
     """Run the requested phase validators and return `[(phase_key, result)]`.
 
     Phase-`all` semantics: a phase whose artifact does not exist yet is skipped.
-    Shared by the default validation run and `--fail-keys` (Unit D, I4). It does
-    NOT reconcile pending-review, so it reads and writes no marker and no lock.
+    Shared by the default validation run, `--fail-keys` (Unit D, I4) and
+    `--pre-panel` (Set 14, AD12). It does NOT reconcile pending-review, so it
+    reads and writes no marker and no lock.
+
+    With `under_review` set, only that phase and the phases before it run; the
+    phase under review runs even when its file is missing (its `<file> exists`
+    FAIL), and a missing upstream phase is skipped.
     """
     validators = {
         "scope": lambda d: validate_scope(d),
         "architecture": lambda d: validate_architecture(d),
         "plan": lambda d: validate_plan(d, project_root),
     }
+    order = list(validators)
     out = []
     for phase_key, validator in validators.items():
+        if under_review is not None:
+            if order.index(phase_key) > order.index(under_review):
+                continue
+            present = resolve_artifact(blueprint_dir, _PHASE_FILES[phase_key]).exists()
+            if phase_key != under_review and not present:
+                continue
+            out.append((phase_key, validator(blueprint_dir)))
+            continue
         if args.phase not in ("all", phase_key):
             continue
         # In "all" mode, skip phases whose files don't exist yet
@@ -2449,6 +2472,40 @@ def _handle_fail_keys(args, blueprint_dir: Path, project_root: Optional[Path]) -
     for line in lines:
         print(line)
     return 0
+
+
+def _handle_pre_panel(args, blueprint_dir: Path, project_root: Optional[Path]) -> int:
+    """`--pre-panel <phase>` mode (Set 14, R9, AD12, I7). Validate the artifact
+    under review and the existing artifacts upstream of it, read the
+    pending-review obligations without reconciling them, class each check by
+    who resolves it and print the report with a closing `PRE-PANEL:` line.
+    Writes nothing: no reconcile, marker, lock or advisory. Exit 0 with no
+    DRAFTER item, 1 with any, 3 when a validator or the readout raises."""
+    use_json = args.output == "json"
+    phase = args.pre_panel
+    try:
+        results = _phase_results(args, blueprint_dir, project_root, under_review=phase)
+        root, bp_rel = _resolve_marker_root_and_key(blueprint_dir, project_root)
+        pending = pending_review_readout(
+            root,
+            bp_rel,
+            decline_cmd=f"validate_blueprint.py {blueprint_dir} --decline-pending",
+            restore_cmd=f"validate_blueprint.py {blueprint_dir} --restore-anchor",
+            running_tier="blueprint",
+        )
+        file_name = resolve_artifact(blueprint_dir, _PHASE_FILES[phase]).name
+        labels = {k: _PHASE_LABELS[k] for k, _r in results}
+        if pending.checks:
+            labels["pending-review"] = "Pending-review"
+        report = classify_pre_panel(results, pending, phase, labels, file_name)
+        text, code = render_pre_panel(report, use_json=use_json)
+    except Exception as exc:  # noqa: BLE001 — fail closed, never a traceback
+        print(f"error: --pre-panel could not validate ({exc.__class__.__name__})")
+        return 3
+    if not use_json:
+        print(f"Validating: {blueprint_dir}\n")
+    print(text)
+    return code
 
 
 def _run_validation(args, blueprint_dir: Path, project_root: Optional[Path]) -> int:
@@ -2603,6 +2660,15 @@ def main():
         "0; exit 3 if a validator raises. No reconcile, marker or lock.",
     )
     mode_group.add_argument(
+        "--pre-panel",
+        choices=["scope", "architecture", "plan"],
+        default=None,
+        help="Read-only: before an artifact's first panel pass, validate it and "
+        "the artifacts upstream of it, class each FAIL as EXPECTED, USER or "
+        "DRAFTER, and end with a 'PRE-PANEL:' line. Exit 0 with no DRAFTER item, "
+        "1 with any, 3 if a validator raises. No reconcile, marker or lock.",
+    )
+    mode_group.add_argument(
         "--set-posture",
         choices=list(POSTURES),
         default=None,
@@ -2748,6 +2814,12 @@ def main():
     # registration, so the cruft sweep never runs and the mode writes nothing.
     if args.fail_keys:
         sys.exit(_handle_fail_keys(args, blueprint_dir, project_root))
+    # Set 14 (AD12): --pre-panel is read-only too, dispatched before the
+    # atexit registration so the cruft sweep never runs.
+    if args.pre_panel is not None:
+        if args.phase != "all":
+            parser.error("--pre-panel names the phase under review; do not pass --phase")
+        sys.exit(_handle_pre_panel(args, blueprint_dir, project_root))
 
     # Best-effort .sdd/ cruft cleanup at process exit.
     # Registered AFTER the arg-validation sys.exit(2) guards above and before the
