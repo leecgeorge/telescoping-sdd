@@ -99,7 +99,7 @@ The user can also request strict-bar without waiting for the trigger — saying 
 
 ### Running a strict-bar pass
 
-Same panelists, same loop steps 1–7. The only change is the invocation prompt: load `references/strict-bar-prompts.md` and append the core filter rule, the current phase's excluded/required lists, and the inspectability instruction to every panelist's prompt. Synthesize, dispose, self-check, and archive as normal — but archive with `python <shared-script-path>/archive_pass.py <artifact> --phase <N> --strict-bar` so the Trajectory Notes record the mode. (For the terminal Phase-3 artifact `PLAN.md`, add `--terminal` as well — `archive_pass.py` hard-rejects that filename without it; see the Terminal-archive invocation in `## The Loop`, step 6.)
+Same panelists, same loop steps 1–7. The only change is the invocation prompt: load `references/strict-bar-prompts.md` and append the core filter rule, the current phase's excluded/required lists, and the inspectability instruction to every panelist's prompt. Run the condenser and the check as `panel-review.md` § The Loop step 2 says, adding `--strict-bar` to every `compact_table.py` command. Synthesize, dispose, self-check, and archive as normal — but archive with `python <shared-script-path>/archive_pass.py <artifact> --phase <N> --strict-bar` so the Trajectory Notes record the mode. (For the terminal Phase-3 artifact `PLAN.md`, add `--terminal` as well — `archive_pass.py` hard-rejects that filename without it; see the Terminal-archive invocation in `## The Loop`, step 6.)
 
 If a strict-bar pass returns HIGHs, those are genuine this-phase decisions. Which way the pass goes depends on how they are disposed — the same unresolved-HIGH test `## The Loop` step 8 states:
 
@@ -111,7 +111,7 @@ This and `### Exit paths by mode` state one rule between them: a STRICT-BAR pass
 
 ### Exit cross-check
 
-When a STRICT-BAR pass returns **zero unresolved HIGHs** — no HIGH other than those disposed `Sealed` / `Accepted as risk` — do not exit directly. Run **one** final NORMAL panel pass as an audit, and archive it with `--cross-check` (this pass does **not** count toward the 5-pass cap).
+When a STRICT-BAR pass returns **zero unresolved HIGHs** — no HIGH other than those disposed `Sealed` / `Accepted as risk` — do not exit directly. Run **one** final NORMAL panel pass as an audit (it runs the condenser and the check without `--strict-bar`), and archive it with `--cross-check` (this pass does **not** count toward the 5-pass cap).
 
 **The priced-edit rule binds the cross-check, not the strict-bar pass that routed to it** (`panel-review.md § The Loop`, step 8). The cross-check is the pass that actually exits, so a row disposed `Addressed` on the cross-check means the cross-check is not the exit. When that happens, **fall back to a NORMAL pass**: set mode back to NORMAL, dispose the cross-check's concerns normally, and continue the loop from step 1 — the same landing state as the over-filter kickback below. Do **not** re-run the cross-check: cross-check passes are excluded from the 5-pass cap, so a cross-check re-running on every edit would have no cap-bounded termination, whereas a NORMAL fall-back counts toward the cap and therefore always reaches the cap gate. The cap counter does not reset. **This governs the two exit branches below**, which state their verdict as a flat *"exit the loop"*.
 

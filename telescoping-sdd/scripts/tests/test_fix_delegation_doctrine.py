@@ -284,7 +284,7 @@ def test_working_files_purpose_list_closed_and_comma_separated(tier):
     s = panel_section(tier, "Working files")
     line = next(l for l in s.split("\n") if l.startswith("**Purposes (closed"))
     names = re.findall(r"`(draft|snapshot|diff|sweep|census)`", line)
-    assert names == ["draft", "snapshot", "diff", "sweep", "census"]
+    assert names == ["draft", "snapshot", "diff", "sweep"]  # Set 16 AD15 retired `census`
     # spec SEAL-19: a comma between the snapshot and diff entries.
     assert re.search(r"`snapshot` \([^)]*\), `diff`", line)
 

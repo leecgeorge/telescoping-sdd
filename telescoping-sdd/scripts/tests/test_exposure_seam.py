@@ -60,8 +60,8 @@ EXPECTED_DELIVERY_PANEL = frozenset(
     {"telescoping-sdd:delivery-manager", "telescoping-sdd:critic", "telescoping-sdd:simplifier"}
 )
 
-EXPECTED_VERSION = "2.36.0"
-CHANGELOG_FIRST_ENTRY = "## 2.36.0 — A PLAN feature is marked Done by a command that checks the definition first"  # em-dash U+2014, NOT a hyphen-minus
+EXPECTED_VERSION = "2.37.0"
+CHANGELOG_FIRST_ENTRY = "## 2.37.0 — The condenser's table is checked against findings that carry IDs"  # em-dash U+2014, NOT a hyphen-minus
 
 
 class SectionMissingError(AssertionError):

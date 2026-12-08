@@ -22,8 +22,9 @@ _PANEL_YIELD = _SCRIPTS / "panel_yield.py"
 _PINNED = [
     ("MED_LOW_CAVEAT", "not equal-confidence"),
     ("MED_LOW_CAVEAT", "under-merging inflates"),
-    ("MED_LOW_CAVEAT", "omission deflates"),
-    ("MED_LOW_CAVEAT", "slightly high"),
+    ("MED_LOW_CAVEAT", "had no ID"),
+    ("MED_LOW_CAVEAT", "only where the census ran"),
+    ("MED_LOW_CAVEAT", "the check detects an omission"),
     ("MED_LOW_CAVEAT", "bidirectional"),
     ("MED_LOW_CAVEAT", "re-grade"),
     ("MED_LOW_CAVEAT", "indistinguishable from a quiet panelist"),
@@ -396,3 +397,11 @@ def test_json_carries_dispatched_positions_and_comparable(tmp_path):
     assert (passes[1]["dispatched_positions"], passes[1]["comparable"]) == ([1, 3], False)
     blob = json.dumps(data)
     assert not any(n in blob for n in _ROSTER_NAMES)
+
+
+def test_med_low_caveat_describes_check_not_census():
+    py = _load()
+    caveat = py.MED_LOW_CAVEAT
+    assert "census detects" not in caveat
+    assert "MED and LOW carry no" not in caveat
+    assert "the check detects an omission and a lowered severity" in caveat

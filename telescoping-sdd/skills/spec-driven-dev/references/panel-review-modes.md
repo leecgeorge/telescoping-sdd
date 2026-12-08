@@ -12,7 +12,7 @@ For those cases the user may opt into **lightweight mode** (a persisted `vibe` p
 
 **The single pass:**
 
-1. Run **one** NORMAL panel pass exactly as `## The Loop` steps 1–4 describe — same three panelists, dispatched together, synthesized in-thread, each concern disposed (`Addressed` / `Deferred → <target>` / `Sealed` / `Accepted as risk` / `User input needed`), every row written to `### Latest pass detail`. Phase 2/3 concern tagging still applies.
+1. Run **one** NORMAL panel pass exactly as `## The Loop` steps 1–4 describe — same three panelists, dispatched together, synthesized in-thread, each concern disposed (`Addressed` / `Deferred → <target>` / `Sealed` / `Accepted as risk` / `User input needed`), every row written to `### Latest pass detail`. Phase 2/3 concern tagging still applies. The pass runs the condenser and the check as step 2 says.
 2. Run the **Synthesizer Self-Check** (`panel-review.md § Synthesizer Self-Check`) against the fixes — this is *not* skipped; it is the cheap catch for synthesizer-introduced regressions and stays mandatory in lightweight mode.
 3. Archive the pass with `python <shared-script-path>/archive_pass.py <artifact> --phase <N>` (add `--terminal` for the terminal Phase-3 artifact `tasks.md`). No special flag exists for lightweight mode — it is an ordinary NORMAL archive; the single Trajectory row is the audit trail.
 4. **Exit to validation regardless of remaining HIGHs.** Do not loop. Before exiting, surface any unresolved HIGH concerns to the user in one line each so the lighter bar is an informed choice ("Lightweight pass left 2 HIGH concerns unresolved: … — proceed to approval, or switch to the full loop?"). `User input needed` rows must still be resolved before validation can pass — lightweight mode does not relax the validator.
@@ -52,7 +52,7 @@ If the only edits since the last panel pass are **mechanical** — string substi
    - Synthesizer self-reads the diff — every changed line must be traceable to the declared rule. If any line introduces new semantic content, the change isn't mechanical; abort the skip and run a panel.
    - Cross-doc consistency — references in sibling artifacts (e.g., `tasks.md`, `design.md`) still resolve.
 3. **If lint fails:** auto-fall-back to a normal panel pass. The lint failure means the declaration was wrong.
-4. **If lint passes:** invoke `python <shared-script-path>/archive_pass.py <artifact> --phase <N> --skip "<reason>"` to record a skipped row in `### Trajectory` (all count columns dashed; Notes set to `skipped (mechanical: <reason>)`). No confirm prompt — the trajectory row is the audit trail. (For the terminal Phase-3 artifact `tasks.md`, add `--terminal` to the command above — `archive_pass.py` hard-rejects that filename without it; see the Terminal-archive invocation in `## The Loop`, step 6.) Proceed to the next pass (or to validation if convergence is met).
+4. **If lint passes:** invoke `python <shared-script-path>/archive_pass.py <artifact> --phase <N> --skip "<reason>"` to record a skipped row in `### Trajectory` (all count columns dashed; Notes set to `skipped (mechanical: <reason>)`). No confirm prompt — the trajectory row is the audit trail. A skipped pass dispatches no panelist, so it runs neither the condenser nor the check. (For the terminal Phase-3 artifact `tasks.md`, add `--terminal` to the command above — `archive_pass.py` hard-rejects that filename without it; see the Terminal-archive invocation in `## The Loop`, step 6.) Proceed to the next pass (or to validation if convergence is met).
 
 **User override (out-of-band, optional):**
 - *Pre-empt:* user instructs "run a panel even though this is mechanical" before the pass starts (e.g., for fragile areas where they want extra eyes).
@@ -100,7 +100,7 @@ From pass 3, a tapered pass is also scoped unless another exception applies. A p
 
 **What the brief carries.** For each fix the previous pass applied, the brief names the new claim or rationale that fix introduced, as the likeliest place for the next findings. The brief names the `### Sealed dispositions` and `### Deferred dispositions` lists as suppression inputs to read, as every dispatch does. A clean result is an acceptable answer for a scoped pass. The brief says so.
 
-**Summary and disposal.** A scoped pass's summary ends with the line `This pass was scoped; say "full read next pass" to have the next pass reviewed in full.` A request made there is honoured on the next pass. Under the scope, a finding outside the changed regions is disposed under step 8's priced-edit rule like any other; one that belongs to a later phase is accepted with a `Defense:` that names its downstream owner, not disposed `Deferred`.
+**Summary and disposal.** A scoped pass's summary ends with the line `This pass was scoped; say "full read next pass" to have the next pass reviewed in full.` A request made there is honoured on the next pass. Under the scope, a finding outside the changed regions is disposed under step 8's priced-edit rule like any other; one that belongs to a later phase is accepted with a `Defense:` that names its downstream owner, not disposed `Deferred`. A scoped pass runs the condenser and the check as `panel-review.md` § The Loop step 2 says; the scope governs what panelists read, not how their findings are synthesized.
 
 A specimen of the orchestrator's message:
 

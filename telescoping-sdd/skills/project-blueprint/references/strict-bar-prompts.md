@@ -28,7 +28,7 @@ Append to every strict-bar panelist prompt:
 
 Append to every strict-bar panelist prompt:
 
-> If you considered a concern and declined to raise it at this bar, state it explicitly and cite which exclusion category it falls under (UX surface, feature AC, ARCH pattern, test strategy, etc.). This list need not be exhaustive, but name your strongest 2–3 declined candidates. If you raise no concerns at all, still produce this declined list — `No new concerns` with an empty declined list is not a valid strict-bar response.
+> If you considered a concern and declined to raise it at this bar, list it under a `## Declined (strict-bar)` heading in your findings file, one line per candidate in the form `- {<prefix>-D<NN>} <candidate> — <exclusion category>`. The ID uses your own finding ID prefix with a `D` before its two digits, numbered from `D01`, so it never equals one of your finding IDs; the exclusion category is the one the candidate falls under (UX surface, feature AC, ARCH pattern, test strategy, etc.). This list need not be exhaustive, but name your strongest 2–3 declined candidates. If you raise no concerns at all, still produce this declined list — `No new concerns` with an empty declined list is not a valid strict-bar response.
 
 The synthesizer reads each panelist's declined list and checks whether any "declined" item is actually shaped for *this* phase and should have cleared the bar. The declined lists also seed downstream-phase re-runs without re-running the full panel.
 
