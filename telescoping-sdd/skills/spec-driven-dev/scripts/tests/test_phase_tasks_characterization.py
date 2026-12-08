@@ -2,11 +2,11 @@
 
 `validate_spec.py --phase tasks` (i.e. `validate_tasks`) checks the PREVIOUS phase
 (`design.md`) approval + `tasks.md` STRUCTURE only — it never checks `tasks.md`'s own
-approval or hash coherence. This pins the load-bearing fact behind `plan-template.md`'s
-corrected DEF-03 "machine (partial assist)" confirmation prose: a green `--phase tasks`
-does NOT mean the feature shipped. If a future `validate_tasks` change added a tasks.md
-self-approval/hash check, this characterization fails — signalling the template prose
-needs updating — rather than letting the prose silently rot.
+approval or hash coherence. This pins the fact that a green `--phase tasks` does NOT
+mean the feature shipped; whether a PLAN feature is Done is checked by
+`validate_blueprint.py --check-done F<n>` (Set 15). If a future `validate_tasks` change
+added a tasks.md self-approval/hash check, this characterization fails, so the change is
+noticed rather than slipping in silently.
 """
 
 from __future__ import annotations

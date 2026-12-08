@@ -380,9 +380,11 @@ def test_blueprint_templates_document_handed_on_form_first(name):
 
 
 def test_plan_template_done_note_states_status_decided_shipped_rule():
-    text = (_SKILLS / "project-blueprint" / "references" / "plan-template.md").read_text(encoding="utf-8")
-    note = text[text.index("Marking a feature **Done**"):]
-    note = note[:note.index("-->")]
+    # Set 15 (R1): the rule moved from the template comment into
+    # project-blueprint/SKILL.md's `## Marking a feature Done` section.
+    text = (_SKILLS / "project-blueprint" / "SKILL.md").read_text(encoding="utf-8")
+    note = text[text.index("## Marking a feature Done\n"):]
+    note = note[:note.index("\n## ", 1)]
     flat = " ".join(note.split())
     assert "every task box in tasks.md is ticked" not in flat
     assert "reads `- [x]`" not in flat

@@ -143,6 +143,38 @@ This reads the token and writes `<project-root>/.sdd/architecture.json` (the dec
 
 The blueprint documents remain the source of truth for project direction. If scope changes, update SCOPE.md first and cascade changes through ARCHITECTURE.md and PLAN.md.
 
+## Marking a feature Done
+
+A PLAN feature is marked Done in three steps:
+
+1. Run `python <script-path>/validate_blueprint.py blueprint/ --check-done F<n>`. It is read-only and prints each condition below as PASS or FAIL with what failed.
+2. Fix what fails.
+3. Run `python <script-path>/validate_blueprint.py blueprint/ --mark-done F<n>`. It re-checks the four conditions and, only when all pass, ticks the feature's row in `## Milestones`.
+
+Both commands exit 0 when Done, 1 when a condition fails, 2 on an argument error, a setup refusal or a write failure, and 3 on an internal error (never a verdict).
+
+**Terms.** *Done* is the four conditions below. *Closed* is a task's state as `is_shipped` decides it. *Ticked* is the `- [x] F<n>` milestone box. Condition 1 is narrower than Done, and is not the merged-branch regime marker of `spec-driven-dev/SKILL.md` § In-flight vs shipped.
+
+**The four conditions**, all evaluated on every run, for the one spec directory `specs/F<n>-<slug>/`:
+
+1. **Artifacts approved and tasks closed.** `spec.md`, `design.md` and `tasks.md` are each approved with a content hash that matches, and every task is closed, where each task's Summary Status decides: `Done` or `Withdrawn` closed, `Skipped` closed too, `Blocked (environment)` open, as is any other value; a task with no Summary row or an empty Status is closed only when its heading is ticked.
+2. **Completion gate passes.** The Phase 4 completion gate passes under its `--strict-r5` behaviour, so a missing declared test fails; any other WARN is printed and does not block.
+3. **Ledger rows resolved.** Every `## Implementation Deviations` row reads `backported` or `declined`, and every `## TDD Exceptions` row reads `accepted`.
+4. **Declined deviations paired.** Every `declined` Deviations row is paired with an `## Accepted Divergences` entry in the form `spec-driven-dev/references/hash-and-cascade.md` states: the entry cites that row's task id.
+
+**A passing `--completion-gate` does not decide Done.** Cases where the gate passes and Done fails include: a missing declared test on an unblocked task (the gate WARNs; Done fails); an absent `tasks.md` on an explicit `generic` stack (the gate's test-existence check skip-PASSes; Done fails); and a `Blocked (environment)` task (it passes the Phase 4 final check and is open under condition 1). Done also needs conditions 1, 3 and 4, which the `--completion-gate` command does not read.
+
+**Fixing conditions 3 and 4** edits `tasks.md`, which then goes through the full re-stamp path, the upstream panel re-review step included (`spec-driven-dev/SKILL.md` § Re-Approval After Edits), after which condition 1 can pass. Never re-stamp to hide an edit.
+
+**The tick.**
+
+- Made only by `--mark-done`, never by a hand edit or a drafter, except a feature with `**Implemented by:** <project>`, ticked by hand once that repo's feature is Done.
+- Hash-neutral: it needs no PLAN re-approval. `--mark-done` refuses an approved PLAN whose recorded hash does not verify under the current hash basis. For a pure hash-basis migration, re-approve the PLAN; for a PLAN edited since approval, take the full re-approval path with its upstream panel re-review step (§ Re-Approval After Edits).
+- A `TickMismatchError` write failure means the PLAN's line separators prevent a one-byte tick: normalise them to LF or CRLF and re-run `--mark-done`. The file is unchanged.
+- While the milestone box is ticked, the feature's `### F<n>:` row and its bullets are byte-frozen under Closed-Feature-Row Immutability (`references/workflow-overview.md`). Un-ticking is a by-hand edit, only for a feature marked Done in error.
+
+**Not part of Done, intentionally not read:** merging, which stays a separate owner step; post-ship obligations (`ROADMAP.md` 10.3); and an open pending-review obligation.
+
 ## Entering the Workflow Mid-Stream
 
 If users already have artifacts (SCOPE.md, ARCHITECTURE.md, and/or PLAN.md), validate them before doing any phase work. The procedure — structural-validity check, auto-restamp on stale hashes (which then routes through the upstream panel re-review step before cascading, exactly as in "Re-Approval After Edits"), halt-and-ask on unchecked boxes, then routing to the right phase — lives in **`references/hash-and-cascade.md` § "Entering the Workflow Mid-Stream"**. Read it before resuming. A stale-hash mid-stream entry is a top-level entry of the re-approval flow; step 3 runs the significance judgment.

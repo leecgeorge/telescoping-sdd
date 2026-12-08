@@ -39,7 +39,14 @@ from typing import Optional
 _SHARED_SCRIPTS = Path(__file__).resolve().parents[3] / "scripts"
 if str(_SHARED_SCRIPTS) not in sys.path:
     sys.path.append(str(_SHARED_SCRIPTS))
+# Set 15 (AD1): this validator's own directory, for `done_cli` (the Done modes
+# and R6 WARNs), with the same guarded append, so the import works however
+# the validator is loaded (by path, from another working directory, …).
+_SKILL_SCRIPTS = Path(__file__).resolve().parent
+if str(_SKILL_SCRIPTS) not in sys.path:
+    sys.path.append(str(_SKILL_SCRIPTS))
 
+import done_cli  # noqa: E402
 from blueprint_common import (  # noqa: E402
     add_lint_checks,
     add_resolution_checks,
@@ -1741,7 +1748,7 @@ def _validate_plan_cfc_coverage(
     # `**Implemented by:**` — optional per-feature cross-project delegation field
     # (CPD I8). Validate every occurrence positionally (malformed value /
     # duplicate-in-block FAILs); absence and preamble occurrences are silent.
-    _parse_implemented_by(content, result)
+    implemented_by = _parse_implemented_by(content, result)
 
     # Cross-artifact CFC checks (coverage walk + orphan-tag scan). specs/ is
     # walked unconditionally — even a PLAN with no CFCs must be scanned for
@@ -1772,6 +1779,12 @@ def _validate_plan_cfc_coverage(
     # below (which only runs when there is CFC work) — so a non-CFC PLAN with
     # colliding spec directories still gets the WARN.
     _emit_duplicate_feature_dir_warns(spec_states, result)
+
+    # Set 15 R6 (AD9): the Done WARNs ride this walk — its entries, its root —
+    # so a refactor that moves or splits the walk must carry this call with it.
+    # warn_only checks only; done_cli guards its whole body.
+    done_cli.emit_done_warns(content, spec_entries, implemented_by, walk_root,
+                             blueprint_dir, result)
 
     if cfc_entries or has_any_cfc_tags:
         prior_hashes = read_cfc_hashes(content)
@@ -2626,7 +2639,7 @@ def main():
     parser.add_argument(
         "--phase",
         choices=["scope", "architecture", "plan", "all"],
-        default="all",
+        default=None,
         help="Which phase to validate (default: all existing files)",
     )
     # Mode flags are mutually exclusive: each selects a distinct operation, and
@@ -2638,6 +2651,24 @@ def main():
         "--approve",
         choices=["scope", "architecture", "plan"],
         help="Approve a phase document (marks it approved with content hash)",
+    )
+    mode_group.add_argument(
+        "--check-done",
+        metavar="F<n>",
+        default=None,
+        help="Read-only: evaluate the Definition of Done for feature F<n> "
+        "(project-blueprint/SKILL.md § Marking a feature Done) and print each "
+        "condition. Exit 0 Done, 1 not Done, 2 argument error or setup refusal, "
+        "3 internal error.",
+    )
+    mode_group.add_argument(
+        "--mark-done",
+        metavar="F<n>",
+        default=None,
+        help="Evaluate the Definition of Done for feature F<n> and, when every "
+        "condition passes, tick its row in PLAN's ## Milestones (one byte, "
+        "hash-neutral, no re-approval). Exit codes as --check-done; 2 also "
+        "for a write failure.",
     )
     parser.add_argument(
         "--force",
@@ -2774,6 +2805,18 @@ def main():
         "exists (never asserts a panel ran); no marker-cache editing.",
     )
     args = parser.parse_args()
+    # Set 15 (AD10, AD14): the Done modes are dispatched first, before the
+    # --source/--reason guard, the mixed-state nudge and the atexit sweep
+    # registration, so --check-done writes nothing; done_cli runs its own
+    # argument check. `--phase` defaults to None so an explicit `--phase all`
+    # is an argument error there; every other mode reads it as "all".
+    if args.check_done is not None or args.mark_done is not None:
+        sys.exit(done_cli.handle_done(
+            args, args.blueprint_dir, args.project_root, mark=args.mark_done is not None,
+            classify_entries=_classified_spec_entries,
+            parse_implemented_by=_parse_implemented_by))
+    if args.phase is None:
+        args.phase = "all"
     # Set 8 SI9: --source and --reason belong to --close-not-significant only,
     # and the reason is checked before anything is read.
     if args.close_not_significant is not None:

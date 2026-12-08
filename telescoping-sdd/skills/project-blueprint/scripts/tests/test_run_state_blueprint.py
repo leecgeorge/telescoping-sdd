@@ -158,7 +158,7 @@ def test_run_state_mutual_exclusion_with_write_arch_config_exit2(tmp_path, monke
     assert exc.value.code == 2
 
 
-@pytest.mark.parametrize("extra", [["--decline-pending"], ["--restore-anchor"]])
+@pytest.mark.parametrize("extra", [["--decline-pending"], ["--restore-anchor"], ["--check-done", "F3"], ["--mark-done", "F3"]])
 def test_run_state_mutual_exclusion_other_mode_flags_exit2(tmp_path, monkeypatch, extra):
     bp_dir = _bp_dir(tmp_path)
     (bp_dir / "SCOPE.md").write_text("# x\n", encoding="utf-8")
