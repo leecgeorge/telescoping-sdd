@@ -2545,3 +2545,196 @@ def test_troubleshooting_completion_gate_section_anchors():
     assert firsts == sorted(firsts)
     # The new section is the last one in the file (AD12).
     assert "\n## " not in section[len(SECTION_HEADING):]
+
+
+# ===========================================================================
+# Set 15 T1 — goldens of `--completion-gate` output, captured before the
+# `run_completion_gate` / `gate_verdict` extraction (design C3) so the
+# extraction is proven byte-for-byte output-neutral.
+# ===========================================================================
+
+_GOLDEN_ROOT = "<ROOT>"
+_GOLDEN_CMD = _re.compile(r"run: \S+ \S+validate_spec\.py ")
+
+
+def _golden_case(name: str, gate_tree, tmp_path) -> tuple:
+    """Build case `name`; return (spec_dir, root, extra CLI args)."""
+    if name == "pass":
+        root, spec_dir = gate_tree(_doc(_code_task("T1", "test_a")),
+                                   {"tests/test_x.py": "def test_a():\n    pass\n"})
+        return spec_dir, root, []
+    if name == "pass_with_warnings":
+        root, spec_dir = gate_tree(_doc(_code_task("T1", "test_missing")))
+        return spec_dir, root, []
+    if name == "fail":
+        root, spec_dir = gate_tree(_doc(_code_task("T1", "test_missing")))
+        return spec_dir, root, ["--strict-r5"]
+    if name == "stack_mismatch":
+        root, spec_dir = gate_tree(_doc(_code_task("T1", "test_a")),
+                                   {"pr/pom.xml": "", "pr/test_x.py": "def test_a():\n    pass\n"})
+        return spec_dir, root / "pr", []
+    if name == "ambiguous":
+        root, spec_dir = gate_tree(_doc(_code_task("T1", "test_a")))
+        (spec_dir / "03_tasks.md").write_text(_doc(_code_task("T1", "test_a")), encoding="utf-8")
+        return spec_dir, root, []
+    if name == "unreadable":
+        root, spec_dir = gate_tree(_doc(_code_task("T1", "test_a")))
+        (spec_dir / "tasks.md").write_bytes(b"# Tasks \xff\xfe broken\n")
+        return spec_dir, root, []
+    if name == "reset_checkpoint":
+        root, spec_dir = gate_tree(_doc(_code_task("T1", "test_a")), stack="generic")
+        return spec_dir, root, []
+    raise AssertionError(name)
+
+
+_GOLDENS: dict = {
+    'pass': (0, "\n".join([
+        'Completion gate: <ROOT>/specs/feat',
+        'Language:        python (from config)',
+        'Search root:     <ROOT>',
+        'Not searched:    virtual environments (.venv/, venv/, any directory holding pyvenv.cfg), node_modules/, .git/. A test defined only in a directory not searched is reported "Not found".',
+        '',
+        '  [PASS] tasks.md exists — <ROOT>/specs/feat/tasks.md',
+        '  [PASS] R5: test function exists — T1/test_a',
+        '',
+        'RESET-CHECKPOINT: Implement completion gate passed for this run (gate checks only — not an assertion of overall feature completion; immediate post-completion housekeeping may still benefit from current context). Highest-value reset point — offer the user a context reset before starting new work.',
+        'Completion gate passed.',
+        '',
+    ])),
+    'pass_with_warnings': (0, "\n".join([
+        'Completion gate: <ROOT>/specs/feat',
+        'Language:        python (from config)',
+        'Search root:     <ROOT>',
+        'Not searched:    virtual environments (.venv/, venv/, any directory holding pyvenv.cfg), node_modules/, .git/. A test defined only in a directory not searched is reported "Not found".',
+        '',
+        '  [PASS] tasks.md exists — <ROOT>/specs/feat/tasks.md',
+        '  [WARN] R5: test function exists — T1/test_missing — Not found under <ROOT> (see the "Not searched:" line). Next: write the test; if it was renamed, update the task\'s **Tests:** field; if it lives in a directory not searched, re-run with --project-root naming that directory.',
+        '',
+        'RESET-CHECKPOINT: Implement completion gate passed for this run (gate checks only — not an assertion of overall feature completion; immediate post-completion housekeeping may still benefit from current context). Highest-value reset point — offer the user a context reset before starting new work.',
+        'Completion gate passed with warnings. Review WARN items above.',
+        '',
+    ])),
+    'fail': (1, "\n".join([
+        'Completion gate: <ROOT>/specs/feat',
+        'Language:        python (from config)',
+        'Search root:     <ROOT>',
+        'Not searched:    virtual environments (.venv/, venv/, any directory holding pyvenv.cfg), node_modules/, .git/. A test defined only in a directory not searched is reported "Not found".',
+        '',
+        '  [PASS] tasks.md exists — <ROOT>/specs/feat/tasks.md',
+        '  [FAIL] R5: test function exists — T1/test_missing — Not found under <ROOT> (see the "Not searched:" line). Next: write the test; if it was renamed, update the task\'s **Tests:** field; if it lives in a directory not searched, re-run with --project-root naming that directory.',
+        '',
+        'Completion gate failed. See FAIL items above.',
+        '',
+    ])),
+    'stack_mismatch': (0, "\n".join([
+        'Completion gate: <ROOT>/specs/feat',
+        'Language:        python (from config)',
+        "  [WARN] Stack: --project-root disagrees with the spec's project — <ROOT>/pr/pom.xml indicates java. The spec's project resolves python (from config, <ROOT>/.sdd/architecture.json), and the gate uses that: --project-root only sets where tests are searched. If java is right for this spec, run: <CMD> <ROOT>/specs/feat --set-language java; otherwise ignore this warning or remove <ROOT>/pr/pom.xml.",
+        'Search root:     <ROOT>/pr',
+        'Not searched:    virtual environments (.venv/, venv/, any directory holding pyvenv.cfg), node_modules/, .git/. A test defined only in a directory not searched is reported "Not found".',
+        '',
+        '  [PASS] tasks.md exists — <ROOT>/specs/feat/tasks.md',
+        '  [PASS] R5: test function exists — T1/test_a',
+        '',
+        'RESET-CHECKPOINT: Implement completion gate passed for this run (gate checks only — not an assertion of overall feature completion; immediate post-completion housekeeping may still benefit from current context). Highest-value reset point — offer the user a context reset before starting new work.',
+        'Completion gate passed with warnings. Review WARN items above.',
+        '',
+    ])),
+    'ambiguous': (1, "\n".join([
+        'Completion gate: <ROOT>/specs/feat',
+        'Language:        python (from config)',
+        '',
+        '  [FAIL] tasks.md resolves to one file — ambiguous: <ROOT>/specs/feat/tasks.md, <ROOT>/specs/feat/03_tasks.md; remove all but one and re-run.',
+        '',
+        'Completion gate failed. See FAIL items above.',
+        '',
+    ])),
+    'unreadable': (1, "\n".join([
+        'Completion gate: <ROOT>/specs/feat',
+        'Language:        python (from config)',
+        '',
+        '  [FAIL] tasks.md is readable — <ROOT>/specs/feat/tasks.md: not valid UTF-8; make it readable UTF-8 text and re-run.',
+        '',
+        'Completion gate failed. See FAIL items above.',
+        '',
+    ])),
+    'reset_checkpoint': (0, "\n".join([
+        'Completion gate: <ROOT>/specs/feat',
+        'Language:        generic (from config)',
+        '',
+        '  [PASS] R5: completion-gate skipped — generic stack (from persisted config <ROOT>/.sdd/architecture.json) — 1 declared test name(s) not checked',
+        '',
+        'RESET-CHECKPOINT: Implement completion gate passed for this run (gate checks only — not an assertion of overall feature completion; immediate post-completion housekeeping may still benefit from current context). Highest-value reset point — offer the user a context reset before starting new work.',
+        'Completion gate passed.',
+        '',
+    ])),
+}
+
+
+@pytest.mark.parametrize("name", [
+    "pass", "pass_with_warnings", "fail", "stack_mismatch", "ambiguous",
+    "unreadable", "reset_checkpoint",
+])
+def test_r2_completion_gate_stdout_matches_pre_extraction_golden(
+        name, gate_tree, run_gate, tmp_path, no_ambient_git):
+    no_ambient_git(tmp_path)
+    spec_dir, search_root, extra = _golden_case(name, gate_tree, tmp_path)
+    rc, out, _err = run_gate([spec_dir, "--completion-gate", "--project-root", search_root, *extra])
+    shown = out.replace(str(tmp_path.resolve()), _GOLDEN_ROOT).replace(str(tmp_path), _GOLDEN_ROOT)
+    # The O3 command names this run's interpreter and script path.
+    shown = _GOLDEN_CMD.sub("run: <CMD> ", shown)
+    assert (rc, shown) == _GOLDENS[name]
+
+
+# ===========================================================================
+# Set 15 T2 — `run_completion_gate` and `gate_verdict` (design C3, I10)
+# ===========================================================================
+
+def test_r2_gate_verdict_returns_the_three_handler_strings():
+    passed = vs.ValidationResult()
+    passed.add("a", True)
+    warned = vs.ValidationResult()
+    warned.add("a", True)
+    warned.add("b", False, "why", warn_only=True)
+    failed = vs.ValidationResult()
+    failed.add("a", False, "why")
+    assert vs.gate_verdict(passed) == VERDICT_PASS
+    assert vs.gate_verdict(warned) == VERDICT_WARN
+    assert vs.gate_verdict(failed) == VERDICT_FAIL
+
+
+def test_r2_run_completion_gate_prints_nothing_and_emits_headers(gate_tree, capsys):
+    root, spec_dir = gate_tree(_doc(_code_task("T1", "test_a")),
+                               {"tests/test_x.py": "def test_a():\n    pass\n"})
+    emitted: list = []
+    res = vs.run_completion_gate(spec_dir, root, emit=emitted.append)
+    captured = capsys.readouterr()
+    assert captured.out == "" and captured.err == ""
+    assert emitted[0] == f"Completion gate: {spec_dir}"
+    assert emitted[1] == "Language:        python (from config)"
+    assert res.passed and not res.has_warnings
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_r2_run_completion_gate_strict_r5_fails_missing_test(gate_tree, capsys, strict):
+    root, spec_dir = gate_tree(_doc(_code_task("T1", "test_missing")))
+    res = vs.run_completion_gate(spec_dir, root, strict_r5=strict, emit=None)
+    assert capsys.readouterr().out == ""
+    sev, _detail = _check(res, "R5: test function exists")
+    if strict:
+        assert sev == "FAIL" and not res.passed
+        assert vs.gate_verdict(res) == VERDICT_FAIL
+    else:
+        assert sev == "WARN" and res.passed
+
+
+def test_r2_run_completion_gate_keeps_stack_mismatch_warn(gate_tree):
+    root, spec_dir = gate_tree(_doc(_code_task("T1", "test_a")),
+                               {"pr/pom.xml": "", "pr/test_x.py": "def test_a():\n    pass\n"})
+    emitted: list = []
+    res = vs.run_completion_gate(spec_dir, root / "pr", emit=emitted.append)
+    assert emitted[:2] == [f"Completion gate: {spec_dir}",
+                           "Language:        python (from config)"]
+    sev, _detail = _check(res, "Stack: --project-root disagrees with the spec's project")
+    assert sev == "WARN"
+    assert res.passed and res.has_warnings

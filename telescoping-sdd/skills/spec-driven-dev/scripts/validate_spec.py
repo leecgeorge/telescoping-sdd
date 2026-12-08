@@ -3582,12 +3582,50 @@ def _handle_completion_gate(args, spec_dir: Path, project_root: Path) -> int:
     prints one (no signal handler, no printing `finally`). Returns 1 if
     anything FAILed, else 0 (missing tests WARN by default, FAIL under
     `--strict-r5`)."""
+    result = run_completion_gate(
+        spec_dir, project_root, language=args.language,
+        strict_r5=args.strict_r5, result=_StreamingResult(_emit_line),
+        emit=_emit_line,
+    )
+    _emit_line("")
+    # Reset-at-gate advisory (R1): terminal, list-free variant — only on a
+    # passing gate (WARN-only counts as passed), just above the verdict.
+    if result.passed:
+        emit_reset_checkpoint("sdd", "tasks", completion_gate=True)
+    _emit_line(gate_verdict(result))
+    return 0 if result.passed else 1
+
+
+def run_completion_gate(
+    spec_dir: Path,
+    project_root: Path,
+    *,
+    language: Optional[str] = None,
+    strict_r5: bool = False,
+    result: Optional[ValidationResult] = None,
+    emit: Optional[Callable[[str], None]] = None,
+) -> ValidationResult:
+    """I10. The completion gate's checks, without its verdict or advisory.
+
+    Resolves the stack from the spec's project via `resolve_language` with
+    `language` as the explicit choice; sends the `Completion gate:` and
+    `Language:` header lines to `emit` (`None` discards them); adds the
+    stack-mismatch WARN; then runs `validate_completion_gate` into `result`
+    (a new ValidationResult when None) and returns it. Prints nothing itself;
+    read-only. Shared by `--completion-gate` and the Done check (Set 15)."""
+    emit = emit if emit is not None else (lambda _line: None)
+    result = ValidationResult() if result is None else result
     # R2 / AD6: the stack comes from the spec's project, exactly as plain
     # validation resolves it; --project-root only sets the search root.
-    language, language_source = _resolve_run_language(args, spec_dir, None)
-    _emit_line(f"Completion gate: {_shown(spec_dir)}")
-    _emit_line(f"Language:        {language} (from {language_source})")
-    result = _StreamingResult(_emit_line)
+    language, language_source = resolve_language(
+        spec_dir,
+        explicit=language,
+        detector=detect_language,
+        known_languages=list(LANGUAGE_PROFILES.keys()),
+        project_root=None,
+    )
+    emit(f"Completion gate: {_shown(spec_dir)}")
+    emit(f"Language:        {language} (from {language_source})")
     # O3 (AD7): the one check added before the gate function runs, so it
     # streams in the header block, right after O2.
     mismatch = _stack_mismatch(spec_dir, project_root, language, language_source)
@@ -3599,21 +3637,20 @@ def _handle_completion_gate(args, spec_dir: Path, project_root: Path) -> int:
             warn_only=True,
         )
     validate_completion_gate(
-        spec_dir, project_root, language, strict_r5=args.strict_r5,
-        language_source=language_source, result=result, emit=_emit_line,
+        spec_dir, project_root, language, strict_r5=strict_r5,
+        language_source=language_source, result=result, emit=emit,
     )
-    _emit_line("")
-    # Reset-at-gate advisory (R1): terminal, list-free variant — only on a
-    # passing gate (WARN-only counts as passed), just above the verdict.
-    if result.passed:
-        emit_reset_checkpoint("sdd", "tasks", completion_gate=True)
+    return result
+
+
+def gate_verdict(result: ValidationResult) -> str:
+    """I10. The completion gate's verdict line for `result`, exactly as
+    `--completion-gate` prints it."""
     if result.passed and not result.has_warnings:
-        _emit_line("Completion gate passed.")
-    elif result.passed:
-        _emit_line("Completion gate passed with warnings. Review WARN items above.")
-    else:
-        _emit_line("Completion gate failed. See FAIL items above.")
-    return 0 if result.passed else 1
+        return "Completion gate passed."
+    if result.passed:
+        return "Completion gate passed with warnings. Review WARN items above."
+    return "Completion gate failed. See FAIL items above."
 
 
 def _resolve_run_language(args, spec_dir: Path, project_root: Optional[Path]):

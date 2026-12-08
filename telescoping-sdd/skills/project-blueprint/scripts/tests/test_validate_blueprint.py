@@ -297,6 +297,10 @@ def _build_synthetic_marketplace(tmp_path: Path) -> Path:
     # artifact_lint.py is a runtime import of both validators (Set 14: the
     # altitude and SHA lints); likewise shipped.
     shutil.copy2(src_scripts / "artifact_lint.py", dst_scripts / "artifact_lint.py")
+    # done_definition.py is imported by the skill-local done_cli.py, which
+    # validate_blueprint imports at load time (Set 15: the Done modes and the
+    # R6 WARNs); likewise shipped in the shared scripts dir.
+    shutil.copy2(src_scripts / "done_definition.py", dst_scripts / "done_definition.py")
 
     src_validator = (
         _REPO_ROOT / "telescoping-sdd" / "skills" / "project-blueprint" / "scripts"
@@ -306,6 +310,8 @@ def _build_synthetic_marketplace(tmp_path: Path) -> Path:
     dst_validator_dir.mkdir(parents=True, exist_ok=True)
     dst_validator = dst_validator_dir / "validate_blueprint.py"
     shutil.copy2(src_validator, dst_validator)
+    # done_cli.py sits beside validate_blueprint.py (Set 15, AD1).
+    shutil.copy2(src_validator.with_name("done_cli.py"), dst_validator_dir / "done_cli.py")
     return dst_validator
 
 
