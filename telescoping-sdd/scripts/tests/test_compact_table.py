@@ -42,12 +42,12 @@ def _table(*rows: str) -> str:
 
 def _row(
     row="1",
-    anchors="arch-H01",
+    anchors="arch-01",
     severity="[HIGH]",
     source="architect",
     scope="[contract]",
     concern="a concern",
-    disposition="Addressed",
+    disposition="",
     fix="edit the thing",
 ):
     return (
@@ -93,12 +93,25 @@ def test_validate_compact_table_rejects_bad_severity():
     ) != []
 
 
-def test_validate_compact_table_accepts_deferred_target_base():
-    """HIGH-1: a `Deferred → design.md` proposal is accepted on its Deferred base."""
+def test_validate_compact_table_accepts_allowed_proposal_kinds():
+    """AD16: a reroute is accepted on every phase, the altitude route on phase 1
+    only, and every other non-empty proposal is rejected."""
     ct = _load()
+    for phase in (1, 2, 3):
+        scope = "" if phase == 1 else "[contract]"
+        assert ct.validate_compact_table(
+            _table(_row(scope=scope, disposition="Sealed → [DEF-07]", fix="")), phase=phase
+        ) == [], phase
+    for target in ("design.md", "ARCHITECTURE.md"):
+        assert ct.validate_compact_table(
+            _table(_row(scope="", disposition=f"Deferred → {target}", fix="")), phase=1
+        ) == [], target
     assert ct.validate_compact_table(
         _table(_row(disposition="Deferred → design.md", fix="")), phase=2
-    ) == []
+    ) != []
+    assert ct.validate_compact_table(
+        _table(_row(disposition="Addressed")), phase=2
+    ) != []
 
 
 def test_validate_compact_table_rejects_out_of_vocab_base():
@@ -114,17 +127,22 @@ def test_validate_compact_table_rejects_empty_source_on_high_row():
     assert ct.validate_compact_table(_table(_row(source="  ")), phase=2) != []
 
 
-def test_validate_compact_table_rejects_missing_anchor_refs_on_high_row():
+def test_validate_compact_table_rejects_missing_anchor_refs_on_any_row():
     ct = _load()
     assert ct.validate_compact_table(_table(_row(anchors="  ")), phase=2) != []
-
-
-def test_validate_compact_table_rejects_empty_fix_on_addressed_high():
-    """LOW-4: an Addressed-base HIGH row must name the fix."""
-    ct = _load()
     assert ct.validate_compact_table(
-        _table(_row(disposition="Addressed", fix="   ")), phase=2
+        _table(_row(anchors="  ", severity="[LOW]", scope="")), phase=2
     ) != []
+
+
+def test_validate_compact_table_fix_instruction_optional_on_every_row():
+    """AD12: FIX-INSTRUCTION is optional on every row."""
+    ct = _load()
+    for severity, scope in (("[HIGH]", "[contract]"), ("[MED]", ""), ("[LOW]", "")):
+        for fix in ("   ", "edit"):
+            assert ct.validate_compact_table(
+                _table(_row(severity=severity, scope=scope, fix=fix)), phase=2
+            ) == [], (severity, fix)
 
 
 def test_validate_compact_table_rejects_embedded_newline_in_free_text():
@@ -159,49 +177,38 @@ def test_validate_compact_table_phase2_forbids_detail_scope():
     assert ct.validate_compact_table(_table(_row(scope="[detail]")), phase=3) == []
 
 
-def test_validate_compact_table_accepts_merged_and_downgrade_shaped_rows():
-    """AD7/DR1: a merged row (multi ANCHOR-REFS/SOURCE) and a same-id downgrade-
-    shaped row (an anchor id on a non-HIGH row) are valid SHAPES the orchestrator
-    must be able to see."""
+def test_validate_compact_table_accepts_merged_row():
+    """A merged row (multi ANCHOR-REFS/SOURCE) is a valid shape. The same-ID
+    downgrade row is no longer one: the check rejects an ID cited twice."""
     ct = _load()
     merged = _row(
         row="1",
-        anchors="arch-H01, sec-H02",
+        anchors="arch-01, sec-02",
         source="architect, security-reviewer",
         scope="[contract]",
     )
-    downgrade = _row(
-        row="2",
-        anchors="arch-H01",
-        severity="[MED]",
-        source="architect",
-        scope="",  # non-HIGH row: SCOPE not required in P3
-        disposition="Accepted as risk",
-        fix="",
-    )
-    assert ct.validate_compact_table(_table(merged, downgrade), phase=3) == []
+    assert ct.validate_compact_table(_table(merged), phase=3) == []
 
 
 def test_compact_table_vocab_matches_archive_pass_labels():
-    """LOW-8/HIGH-1: the accepted disposition-base label set is exactly
-    archive_pass.DISPOSITION_LABELS AND a `Deferred → target` is accepted — pins
-    the SHARED split rule imported via archive_pass.is_known_disposition."""
+    """The two allowed proposal kinds' bases are in archive_pass.DISPOSITION_LABELS,
+    and a base outside the vocabulary keeps the out-of-vocabulary message —
+    through the SHARED split rule archive_pass.is_known_disposition."""
     ct = _load()
     if str(_SCRIPTS) not in sys.path:
         sys.path.insert(0, str(_SCRIPTS))
     import archive_pass
 
-    for label in archive_pass.DISPOSITION_LABELS:
-        # Addressed needs a fix; others don't. Deferred/User-input need extras
-        # only at the on-disk archive layer, not in the shape validator.
-        fix = "edit" if label == "Addressed" else ""
-        assert ct.validate_compact_table(
-            _table(_row(disposition=label, fix=fix)), phase=2
-        ) == [], label
-    # And a base-extracted targeted Deferred is accepted (shared split rule).
+    for kind in ("Sealed → [DEF-07]", "Deferred → design.md"):
+        assert archive_pass.disposition_base(kind) in archive_pass.DISPOSITION_LABELS, kind
     assert ct.validate_compact_table(
-        _table(_row(disposition="Deferred → tasks.md", fix="")), phase=2
+        _table(_row(scope="", disposition="Deferred → design.md", fix="")), phase=1
     ) == []
+    assert not archive_pass.is_known_disposition("Bogus → [DEF-07]")
+    v = ct.validate_compact_table(
+        _table(_row(disposition="Bogus → [DEF-07]", fix="")), phase=2
+    )
+    assert any("out-of-vocabulary" in m for m in v), v
 
 
 # --- validate_discrepancy_list ---------------------------------------------
@@ -279,19 +286,18 @@ def test_validate_compact_table_accepts_med_row_with_populated_source():
     ) == []
 
 
-def test_validate_compact_table_anchor_refs_stays_high_only():
+def test_validate_compact_table_anchor_refs_required_on_every_row():
     ct = _load()
     v = ct.validate_compact_table(
         _table(_row(severity="[MED]", anchors="")), phase=2
     )
-    assert not any("ANCHOR-REFS empty" in m for m in v), v
+    assert any("ANCHOR-REFS empty" in m for m in v), v
 
 
-def test_validate_compact_table_disposition_proposal_empty_stays_high_only():
+def test_validate_compact_table_accepts_empty_proposal_on_any_row():
     ct = _load()
-    v = ct.validate_compact_table(
-        _table(_row(severity="[MED]", disposition="", fix="")), phase=2
-    )
-    assert not any("DISPOSITION-PROPOSAL empty" in m for m in v), v
-    # The out-of-vocabulary check on an empty proposal still fires, as today.
-    assert any("out-of-vocabulary" in m for m in v), v
+    for severity, scope in (("[HIGH]", "[contract]"), ("[MED]", ""), ("[LOW]", "")):
+        v = ct.validate_compact_table(
+            _table(_row(severity=severity, scope=scope, disposition="", fix="")), phase=2
+        )
+        assert v == [], (severity, v)

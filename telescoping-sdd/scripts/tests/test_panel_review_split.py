@@ -204,6 +204,30 @@ POST_SPLIT_CONTENT_EDITS: list[tuple[str, str, str]] = [
         "Lint-class work doesn't need a design review; running a full panel on a sed cleanup wastes cycles and risks the panel objecting to phrasing artifacts of the cleanup itself.",
         "Lint-class work doesn't need a design review; running a full panel on a sed cleanup wastes cycles and risks the panel objecting to phrasing artifacts of the cleanup itself.\n\n**A skipped pass is never the pass a loop exits on** (`panel-review.md § The Loop`, step 8, *The priced-edit rule*): the skip records a mechanical edit no panelist read, which is exactly the property that rule protects. This changes neither `--skip`'s semantics nor step 8's **What the skip forfeits.** clause.",
     ),
+    # Set 16 T15 (R5, AD14): each mode states whether it runs the condenser
+    # and the check.
+    (
+        '## Lightweight Mode (single-pass panel)',
+        'Phase 2/3 concern tagging still applies.',
+        'Phase 2/3 concern tagging still applies. The pass runs the condenser and the check as step 2 says.',
+    ),
+    (
+        '## When to Skip the Panel',
+        'No confirm prompt — the trajectory row is the audit trail.',
+        'No confirm prompt — the trajectory row is the audit trail. A skipped pass dispatches no panelist, so it runs neither the condenser nor the check.',
+    ),
+    # Set 16 T16 (R5, AD14): a STRICT-BAR pass runs the check with --strict-bar;
+    # the exit cross-check runs it without.
+    (
+        '## Strict-Bar Convergence Mode',
+        'Synthesize, dispose, self-check, and archive as normal',
+        'Run the condenser and the check as `panel-review.md` § The Loop step 2 says, adding `--strict-bar` to every `compact_table.py` command. Synthesize, dispose, self-check, and archive as normal',
+    ),
+    (
+        '## Strict-Bar Convergence Mode',
+        'Run **one** final NORMAL panel pass as an audit,',
+        'Run **one** final NORMAL panel pass as an audit (it runs the condenser and the check without `--strict-bar`),',
+    ),
 ]
 
 

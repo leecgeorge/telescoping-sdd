@@ -41,9 +41,9 @@ COMPACT_TABLE_COLUMNS = (
     "ROW | ANCHOR-REFS | SEVERITY | SOURCE | SCOPE | CONCERN "
     "| DISPOSITION-PROPOSAL | FIX-INSTRUCTION"
 )
-RECONCILE_PHRASE = "Reconcile the returned table by identity, per anchor"
+RECONCILE_PHRASE = "Reconcile the table by identity with the check"
 FALLBACK_PHRASE = "Fall back on failure"
-GRAMMAR_HELPER_PHRASE = "compact_table.validate_compact_table"
+GRAMMAR_HELPER_PHRASE = "<shared-script-path>/compact_table.py"
 PROJECTION_FORMULA = (
     '`Severity ← SEVERITY`; `Source ← SOURCE`; '
     '`Concern ← SCOPE + " " + CONCERN` for Phase 2/3 HIGH rows '
@@ -303,8 +303,10 @@ def test_condenser_source_bullet_keeps_merged_row_clause() -> None:
     )
 
 
-def test_condenser_anchor_refs_bullet_stays_high_only() -> None:
-    assert "non-empty on every HIGH row" in _grammar_bullet("ANCHOR-REFS")
+def test_condenser_anchor_refs_bullet_every_row() -> None:
+    bullet = _grammar_bullet("ANCHOR-REFS")
+    assert "non-empty on every row" in bullet
+    assert "non-empty on every HIGH row" not in bullet
 
 
 def test_condenser_refusal_example_matches_ad2_grammar() -> None:
@@ -318,138 +320,33 @@ def test_condenser_refusal_example_matches_ad2_grammar() -> None:
     assert not AD2_GRAMMAR.match("CONDENSER REFUSED — something went wrong.")
 
 
-# --- Unit C (T3): step-2 census sub-step + refusal routing (R1, R11) -------
-import shutil  # noqa: E402
-import subprocess  # noqa: E402
-import textwrap  # noqa: E402
-
-CENSUS_PHRASES = (
-    "Census sub-step",
-    "NO-SECTION",
-    "shortfall",
-    "excess",
+# --- Unit C (T3), Set 16: step-2 check sub-step + refusal routing ----------
+CHECK_PHRASES = (
+    "Check sub-step",
+    "--check-findings",
+    "--expect-rows",
+    "--repair-of",
     "CONDENSER REFUSED",
-    "set -- '",
-    'for f in "$@"',
 )
 
 
 @pytest.mark.parametrize("path", BOTH)
-def test_step2_census_substep_present(path: Path) -> None:
+def test_step2_check_substep_present(path: Path) -> None:
     block = _extract_loop_step2(_read(path), path)
-    for phrase in CENSUS_PHRASES:
+    for phrase in CHECK_PHRASES:
         assert phrase in block, (path, phrase)
-    # [SEAL-06]: a census failure has its own routing clause, not a slot in
-    # the returned-table *structurally* off parenthetical.
-    m = re.search(r"\*structurally\* off \(([^)]*)\)", block)
-    assert m, path
-    assert "census failure" not in m.group(1), (path, m.group(1))
-    assert "census discrepancy" in m.group(1), (path, m.group(1))
-    assert "records a census failure" in block, path
-    assert "CONDENSER REFUSED" in m.group(1), (path, m.group(1))
     assert "without dispatching the condenser" in block, path
-    # [SEAL-18]: the census is moot once the manifest check already fell back.
-    assert "moot" in block, path
 
 
 @pytest.mark.parametrize("path", BOTH)
-def test_pass_summary_names_refusal_and_census(path: Path) -> None:
+def test_pass_summary_names_refusal_and_failed_check(path: Path) -> None:
     section = _extract_section(_read(path), PASS_SUMMARY_HEADING, path)
     bullet = next(
         ln for ln in section.splitlines() if "degraded-mode disclosure" in ln
     )
     assert "CONDENSER REFUSED" in bullet, path
-    assert "census" in bullet, path
-
-
-def _census_fence(path: Path) -> str:
-    block = _extract_loop_step2(_read(path), path)
-    start = block.index("Census sub-step")
-    m = re.search(r"\n( +)```bash\n(.*?)\n\1```", block[start:], re.DOTALL)
-    assert m, f"{path}: census fence not found"
-    for line in m.group(2).splitlines():
-        assert line.startswith("   "), (path, line)  # every fence line indented ≥3
-    return textwrap.dedent(m.group(2))
-
-
-def _sq(p: str) -> str:
-    """The doctrine's own quoting rule: single quotes, ' written as '\\'' ."""
-    return "'" + p.replace("'", "'\\''") + "'"
-
-
-def _run_census(path: Path, files: list) -> dict:
-    if shutil.which("bash") is None or shutil.which("awk") is None:
-        pytest.skip("bash/awk not available")
-    script = _census_fence(path)
-    for k, f in enumerate(files, start=1):
-        placeholder = f"'<findings-path-{k}>'"
-        assert placeholder in script, (path, placeholder)
-        script = script.replace(placeholder, _sq(str(f)))
-    out = subprocess.run(
-        ["bash", "-c", script], capture_output=True, text=True, check=False
-    ).stdout
-    # Parse: locate each known "<path> " prefix in order.
-    prefixes = [str(f) + " " for f in files]
-    positions = []
-    cursor = 0
-    for p in prefixes:
-        i = out.index(p, cursor)
-        positions.append(i)
-        cursor = i + len(p)
-    assert positions[0] == 0, f"text precedes the first prefix: {out!r}"
-    result = {}
-    for k, (p, i) in enumerate(zip(prefixes, positions)):
-        end = positions[k + 1] if k + 1 < len(positions) else len(out)
-        result[p[:-1]] = out[i + len(p):end].strip()
-    return result
-
-
-_MF_TWO_WITH_REGRESSION = (
-    "# findings\n\n## Machine findings\n\n"
-    "- [HIGH] one — why\n"
-    "- [HIGH] [REGRESSION] two — why\n\n"
-    "## Assessment (human)\n\n- [HIGH] prose bullet\n- [HIGH] another\n"
-)
-_MF_QUIET = "# findings\n\n## Machine findings\n\n## Assessment (human)\n\nquiet\n"
-_MF_THREE = (
-    "## Machine findings\n- [HIGH] a — r\n- [MED] b — r\n- [LOW] c — r\n"
-)
-_NO_SECTION = "# findings\n\n## Assessment (human)\n\n- [HIGH] prose only\n"
-
-
-def _awkward_dir(tmp_path: Path) -> Path:
-    d = tmp_path / "dir with $HOME and 'quote'"
-    d.mkdir()
-    return d
-
-
-@pytest.mark.parametrize("path", BOTH)
-def test_census_command_run_a_present_files_exact_mapping(
-    path: Path, tmp_path: Path
-) -> None:
-    d = _awkward_dir(tmp_path)
-    f1, f2, f3 = d / "a-p1-x.md", d / "a-p1-y.md", d / "a-p1-z.md"
-    f1.write_text(_MF_TWO_WITH_REGRESSION)
-    f2.write_text(_MF_QUIET)
-    f3.write_text(_MF_THREE)
-    got = _run_census(path, [f1, f2, f3])
-    assert got == {str(f1): "2", str(f2): "0", str(f3): "3"}, got
-
-
-@pytest.mark.parametrize("path", BOTH)
-def test_census_command_run_b_failures_exact_mapping(
-    path: Path, tmp_path: Path
-) -> None:
-    d = _awkward_dir(tmp_path)
-    f1, f2, f3 = d / "b-p1-x.md", d / "b-p1-missing.md", d / "b-p1-z.md"
-    f1.write_text(_MF_THREE)
-    f3.write_text(_NO_SECTION)
-    got = _run_census(path, [f1, f2, f3])
-    assert got[str(f1)] == "3", got
-    # [SEAL-27]: the one two-valued entry — never a digit string.
-    assert got[str(f2)] in ("", "NO-SECTION"), got
-    assert got[str(f3)] == "NO-SECTION", got
-    assert set(got) == {str(f1), str(f2), str(f3)}, got
+    assert "the check failed" in bullet, path
+    assert "census" not in bullet, path
 
 
 # --- Unit C (T10): --panel-roster, panel= token and panel-log doctrine -----
@@ -583,7 +480,7 @@ CONDENSER_ALTITUDE_INPUT = (
 CONDENSER_DEFERRAL_RULE = (
     "On a Phase 1 artifact, a row whose fix would be content the downstream artifact owns "
     "is proposed `Deferred → design.md` (spec) or `Deferred → ARCHITECTURE.md` (SCOPE), "
-    "never `Addressed`; on a Phase 2 or Phase 3 artifact the proposal rules are unchanged."
+    "never `Addressed`."
 )
 
 
@@ -602,4 +499,5 @@ def test_condenser_proposes_deferral_for_mechanism_phase1() -> None:
 def test_condenser_altitude_rule_limited_to_phase1() -> None:
     body = _read(CONDENSER)
     assert body.count(CONDENSER_DEFERRAL_RULE) == 1
-    assert "on a Phase 2 or Phase 3 artifact the proposal rules are unchanged" in body
+    # Set 16 R4 narrows Phase 2/3 proposals to the reroute (Coexistence rule, AD20).
+    assert "on a Phase 2 or Phase 3 artifact the proposal rules are unchanged" not in body
